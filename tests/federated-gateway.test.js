@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FederatedGateway } from '../federated-gateway.js';
+import { StreamQueue } from '../federated-streams.js';
 
 const owner = { principal: { kind: 'owner' }, signal: new AbortController().signal };
 const requestSchema = { type: 'object', properties: { sessionId: { type: 'string' }, workspaceId: { type: 'string' }, content: {} } };
@@ -185,6 +186,78 @@ test('projection identities and workspace mutation replies retain their owning c
   assert.equal(renamed.workspace.title, 'New name（Remote-PC）');
 });
 
+test('native subagent IDs agree across projections, control, follow, catalog and status events', { timeout: 1500 }, async t => {
+  const { gateway } = fixture();
+  const parentId = 'dsh-peer:["remote","session","same"]', childId = 'dsh-peer:["remote","session","child"]';
+  const payload = { args: { request: { sessionId: parentId } } };
+  const external = { id: 'external-job', mode: 'external', name: 'External', sessionId: 'opaque' };
+  const values = { subagentCatalog: [{ id: 'child', mode: 'continuable', name: 'Worker' }, external], opaque: { id: 'child' } };
+  const baseline = { asOfSeq: 4, values }, hints = { kind: 'cached', ...baseline };
+  const mappedValues = { ...values, subagentCatalog: [{ ...values.subagentCatalog[0], id: childId }, external] };
+  const original = gateway.descriptor;
+  gateway.descriptor = endpoint => endpoint === 'session/projections' ? { ...original(endpoint), result: { jsonSchema: { type: 'object', properties: { values: { type: 'object', properties: {
+    subagentCatalog: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, sessionId: { type: 'string' } } } },
+    opaque: { type: 'object', properties: { id: { type: 'string' } } },
+  } } } } } } : original(endpoint);
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  const events = new StreamQueue();
+  let projections = baseline;
+  gateway.channels.retain = async () => ({
+    async call(endpoint, request) {
+      if (endpoint === 'session/projections') {
+        assert.deepEqual(request.args.request, { sessionId: 'same' });
+        return { ok: true, value: projections };
+      }
+      assert.equal(endpoint, 'session/list');
+      return { ok: true, value: { items: [{ sessionId: 'same', projections: hints }, { sessionId: 'child', parentSessionId: 'same' }] } };
+    },
+    async *open(endpoint, _payload, signal) {
+      if (endpoint === 'session/follow') {
+        yield { type: 'snapshot', header: { id: 'same' }, records: [], projections: baseline };
+      } else if (endpoint === 'session/control') {
+        yield { type: 'baseline', value: { projections: { same: baseline } } };
+        yield { type: 'projection', sessionId: 'same', seq: 5, changes: [{ key: 'subagentCatalog', val: values.subagentCatalog }] };
+        yield* new StreamQueue().iterate(signal);
+      } else if (endpoint === '$events') {
+        yield { type: 'ready', clientId: 'remote-client' };
+        yield* events.iterate(signal);
+      }
+    },
+  });
+
+  const readProjections = async () => (await gateway.call('session/projections', payload, stop.signal, owner)).value;
+  assert.deepEqual(await readProjections(), { asOfSeq: 4, values: mappedValues });
+  projections = hints;
+  assert.deepEqual(await readProjections(), { kind: 'cached', asOfSeq: 4, values: mappedValues });
+  projections = null;
+  assert.equal(await readProjections(), null);
+
+  const [follow] = await Array.fromAsync(gateway.open('session/follow', payload, stop.signal, owner));
+  assert.deepEqual(follow.projections, { asOfSeq: 4, values: mappedValues });
+  const control = gateway.open('session/control', { args: {} }, stop.signal, owner)[Symbol.asyncIterator]();
+  const published = (await control.next()).value.value.projections[parentId];
+  if (published) assert.deepEqual(published, { asOfSeq: 4, values: mappedValues });
+  let update;
+  do {
+    update = (await control.next()).value;
+    assert.equal(update.sessionId, parentId);
+    assert.deepEqual(update.changes.find(change => change.key === 'subagentCatalog').val, mappedValues.subagentCatalog);
+  } while (update.seq !== 5);
+
+  const { value: list } = await gateway.call('session/list', { args: { _request: {} } }, stop.signal, owner);
+  assert.deepEqual(list.items.find(row => row.sessionId === parentId).projections, { ...hints, values: mappedValues });
+  assert.equal(list.items.find(row => row.sessionId === childId).parentSessionId, parentId);
+
+  events.push({ type: 'emit', event: 'api-session/status', args: ['child', true] });
+  const notifications = gateway.open('$events', { args: {} }, stop.signal, owner)[Symbol.asyncIterator]();
+  try {
+    let status;
+    do { status = (await notifications.next()).value; } while (status && status.event !== 'api-session/status');
+    assert.deepEqual(status?.args, [childId, true]);
+  } finally { stop.abort(); await Promise.all([control.return(), notifications.return()]); }
+});
+
 test('a remote event carrier becoming ready loads its catalog even after the initial list has returned', { timeout: 1500 }, async () => {
   const { gateway, calls } = fixture();
   const stop = new AbortController();
@@ -217,6 +290,92 @@ test('a ready remote event carrier loads its sessions even when device presence 
     assert.equal(found, true, 'a live authenticated carrier must not lose its session catalog to transient presence');
     assert.equal(calls.some(row => row[0] === 'remote' && row[1] === 'session/list'), true);
   } finally { clearTimeout(timer); stop.abort(); await iterator.return(); }
+});
+
+test('live remote status wins over an in-flight catalog and cached replays until the next fresh snapshot', { timeout: 1500 }, async t => {
+  const { gateway } = fixture(), events = new StreamQueue(), reads = new StreamQueue();
+  const pending = new Set();
+  const childId = gateway.identities.encode('remote', 'session', 'same');
+  const original = gateway.channels.retain.bind(gateway.channels);
+  gateway.channels.retain = async (...args) => {
+    const channel = await original(...args);
+    return { ...channel, async call() {
+      const response = Promise.withResolvers();
+      pending.add(response);
+      reads.push(response);
+      try { return await response.promise; } finally { pending.delete(response); }
+    }, async *open(_endpoint, _payload, signal) {
+      yield { type: 'ready', clientId: 'remote-client' };
+      yield* events.iterate(signal);
+    } };
+  };
+  const payload = { args: { _request: {} } }, stop = new AbortController();
+  t.after(() => stop.abort());
+  const snapshots = reads.iterate(stop.signal);
+  const notifications = gateway.open('$events', { args: {} }, stop.signal, owner)[Symbol.asyncIterator]();
+  const snapshot = running => ({ ok: true, value: { items: [{ sessionId: 'same', running, updatedAt: 7 }] } });
+  const sendStatus = async running => {
+    events.push({ type: 'emit', event: 'api-session/status', args: ['same', running] });
+    let frame;
+    do { frame = (await notifications.next()).value; } while (frame && frame.event !== 'api-session/status');
+    assert.deepEqual(frame?.args, [childId, running]);
+  };
+  const list = () => gateway.call('session/list', payload, stop.signal, owner);
+  let initial;
+  try {
+    assert.equal((await notifications.next()).value.type, 'ready');
+    const first = (await snapshots.next()).value;
+    initial = list();
+    await sendStatus(true);
+    first.resolve(snapshot(false));
+    const added = (await notifications.next()).value;
+    assert.deepEqual(added, { type: 'emit', event: 'api-session/added', args: [{ sessionId: childId, running: true, updatedAt: 7 }] });
+    assert.equal((await initial).value.items.find(row => row.sessionId === childId).running, true);
+
+    const cached = list();
+    const second = (await snapshots.next()).value;
+    const cachedRows = (await cached).value.items;
+    assert.equal(cachedRows.find(row => row.sessionId === childId).running, true);
+    assert.equal(cachedRows.find(row => row.sessionId === 'same').running, false);
+    await sendStatus(false);
+    second.resolve(snapshot(true));
+    assert.equal((await notifications.next()).value.args[0].running, false);
+    await gateway.catalogInflight;
+
+    const fresh = list();
+    (await snapshots.next()).value.resolve(snapshot(true));
+    assert.equal((await notifications.next()).value.args[0].running, true);
+    assert.equal((await fresh).value.items.find(row => row.sessionId === childId).running, true);
+  } finally {
+    for (const response of pending) response.resolve(snapshot(false));
+    stop.abort(); await notifications.return(); await initial?.catch(() => {});
+  }
+});
+
+test('disconnect discards status from the old Host generation and ignores its late catalog reply', { timeout: 1500 }, async () => {
+  const { gateway } = fixture(), response = Promise.withResolvers(), started = Promise.withResolvers();
+  const original = gateway.channels.retain.bind(gateway.channels);
+  let stale = false;
+  gateway.channels.retain = async (...args) => {
+    const channel = await original(...args);
+    return { ...channel, async call(...args) {
+      if (!stale) return channel.call(...args);
+      started.resolve(); return response.promise;
+    } };
+  };
+  const payload = { args: { _request: {} } }, id = gateway.identities.encode('remote', 'session', 'same');
+  const list = () => gateway.call('session/list', payload, owner.signal, owner);
+  await list();
+  gateway.status('remote', true);
+  stale = true;
+  const interrupted = gateway.refreshCatalog('remote', payload, owner);
+  await started.promise;
+  gateway.events.notification('remote', { type: 'emit', event: 'api-session/status', args: ['same', true] });
+  gateway.status('remote', false);
+  response.resolve({ ok: true, value: { items: [{ sessionId: 'same', running: true, updatedAt: 9 }] } });
+  assert.equal(await interrupted, false);
+  gateway.hosts = async () => [];
+  assert.equal((await list()).value.items.find(row => row.sessionId === id).running, false);
 });
 
 test('a transient remote catalog failure retries while its event carrier stays ready', { timeout: 2200 }, async () => {

@@ -9,21 +9,21 @@ export class FederatedEvents {
   async *open(signal, peer) {
     const clientId = randomUUID(), queue = new StreamQueue(), stop = new AbortController();
     const active = AbortSignal.any([signal, peer.signal, stop.signal]);
-    const client = { peer, pending: new Map(), active, queue };
+    const client = { peer, pending: new Map(), readyHosts: new Set(), active, queue };
     this.clients.set(clientId, client);
     const tasks = [];
     const pump = host => (async () => {
       let delay = 500;
       while (!active.aborted) {
-      let channel, catalogRecovery;
+      let channel, catalogRecovery, upstreamId;
       const generation = new AbortController(), current = AbortSignal.any([active, generation.signal]);
       try {
         channel = await this.gateway.channel(host.hostId, peer, active);
-        let upstreamId;
         for await (const frame of await channel.open('$events', { args: {} }, active)) {
           if (!upstreamId) {
             if (frame.type !== 'ready' || typeof frame.clientId !== 'string') throw new Error('EVENT_READY_REQUIRED');
             upstreamId = frame.clientId;
+            client.readyHosts.add(host.hostId);
             this.gateway.status(host.hostId, true); delay = 500;
             if (host.hostId !== 'local') catalogRecovery = this.gateway.recoverCatalog(host.hostId, peer, current);
             if (host.hostId === 'local') queue.push({ type: 'ready', clientId, host: frame.host });
@@ -44,8 +44,12 @@ export class FederatedEvents {
         if (!active.aborted) throw new Error('Host event stream ended');
       } catch (error) {
         if (!active.aborted && host.hostId === 'local') { queue.end(error); return; }
-        if (!active.aborted) this.gateway.status(host.hostId, false);
       } finally {
+        client.readyHosts.delete(host.hostId);
+        if (host.hostId !== 'local' && ![...this.clients.values()].some(other => !other.active.aborted && other.readyHosts.has(host.hostId))) {
+          if (!active.aborted) this.gateway.status(host.hostId, false);
+          else if (upstreamId) this.gateway.resetCatalogStatus(host.hostId);
+        }
         generation.abort();
         await catalogRecovery;
         for (const [id, pending] of client.pending) if (pending.channel === channel) { client.pending.delete(id); queue.push({ type: 'cancel', eventId: id }); }
@@ -72,6 +76,8 @@ export class FederatedEvents {
   notification(hostId, frame) {
     if (['llm/adapters-updated', 'llm/models-updated', 'settings/document-updated', 'credentials/record-updated', 'credentials/reference-updated'].includes(frame.event)) for (const listener of this.gateway.statusListeners) listener({ hostId, online: true, catalogChanged: true });
     if (frame.event === 'api-session/added') return { ...frame, args: [this.gateway.summary(hostId, frame.args[0])] };
+    if (frame.event === 'api-session/status') this.gateway.recordCatalogStatus(hostId, ...frame.args);
+    if (frame.event === 'api-session/removed') this.gateway.removeCatalogStatus(hostId, frame.args[0]);
     if (frame.event.startsWith('api-session/')) return { ...frame, args: [this.gateway.identities.encode(hostId, 'session', frame.args[0]), ...frame.args.slice(1)] };
     return hostId === this.gateway.baseHost ? frame : undefined;
   }

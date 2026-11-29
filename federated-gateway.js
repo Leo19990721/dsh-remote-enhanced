@@ -16,6 +16,7 @@ export class FederatedGateway {
     this.streamStates = new Map();
     this.statuses = new Map(); this.statusListeners = new Set();
     this.catalogs = new Map(); this.catalogInflight = undefined; this.catalogReads = new Map(); this.catalogErrors = new Map();
+    this.catalogStatus = new Map(); this.catalogStatusSeq = 0;
   }
   owner(peer) { if (peer?.principal?.kind !== 'owner') throw new Error('OWNER_REQUIRED'); peer.signal?.throwIfAborted(); }
   input(endpoint, payload) {
@@ -32,8 +33,24 @@ export class FederatedGateway {
   }
   status(hostId, online) {
     if (this.statuses.get(hostId) === online) return;
+    if (!online) {
+      this.resetCatalogStatus(hostId);
+      this.catalogReads.delete(hostId);
+    }
     this.statuses.set(hostId, online);
     for (const listener of this.statusListeners) listener({ hostId, online });
+  }
+  resetCatalogStatus(hostId) { this.catalogStatus.delete(hostId); }
+  removeCatalogStatus(hostId, sessionId) { this.catalogStatus.get(hostId)?.delete(sessionId); }
+  recordCatalogStatus(hostId, sessionId, running) {
+    if (hostId === 'local' || typeof sessionId !== 'string' || typeof running !== 'boolean') return;
+    let updates = this.catalogStatus.get(hostId);
+    if (!updates) this.catalogStatus.set(hostId, updates = new Map());
+    updates.set(sessionId, { seq: ++this.catalogStatusSeq, running });
+  }
+  catalogSummary(hostId, row) {
+    const running = this.catalogStatus.get(hostId)?.get(row.sessionId)?.running ?? row.running;
+    return this.summary(hostId, running === row.running ? row : { ...row, running });
   }
   async *statusStream(signal) {
     const queue = new StreamQueue(), listener = value => queue.push(value);
@@ -56,13 +73,25 @@ export class FederatedGateway {
       let channel;
       try {
         channel = await this.channel(hostId, peer, signal);
+        if (this.catalogReads.get(hostId) !== job) return false;
+        const startedAt = this.catalogStatusSeq;
         const result = await channel.call('session/list', payload, signal);
+        if (this.catalogReads.get(hostId) !== job) return false;
+        signal.throwIfAborted();
         if (!result.ok) throw Object.assign(new Error('Session catalog unavailable'), { code: result.error?.code });
         if (!Array.isArray(result.value?.items)) throw new Error('Invalid Session catalog');
+        // The unversioned snapshot can supersede older status events, but not
+        // events received while it was in flight. Keep these for cache replays.
+        const updates = this.catalogStatus.get(hostId);
+        if (updates) {
+          for (const [id, update] of updates) if (update.seq <= startedAt) updates.delete(id);
+          if (!updates.size) this.catalogStatus.delete(hostId);
+        }
         this.catalogs.set(hostId, result.value.items); this.catalogErrors.delete(hostId);
-        for (const row of result.value.items) this.events.emit({ type: 'emit', event: 'api-session/added', args: [this.summary(hostId, row)] });
+        for (const row of result.value.items) this.events.emit({ type: 'emit', event: 'api-session/added', args: [this.catalogSummary(hostId, row)] });
         return true;
       } catch (error) {
+        if (this.catalogReads.get(hostId) !== job) return false;
         // Counts and fixed failure categories only; never retain session content.
         const previous = this.catalogErrors.get(hostId);
         this.catalogErrors.set(hostId, { attempts: (previous?.attempts || 0) + 1, failure: signal.aborted ? 'interrupted' : 'read-failed', issue: connectionIssue(error) });
@@ -107,7 +136,7 @@ export class FederatedGateway {
     if (local.ok) rows.unshift({ hostId: 'local', items: local.value.items });
     rows.sort((a, b) => Number(b.hostId === this.baseHost) - Number(a.hostId === this.baseHost));
     if (!rows.length) return local;
-    return { ok: true, value: { items: rows.flatMap(({ hostId, items }) => items.map(row => this.summary(hostId, row))) } };
+    return { ok: true, value: { items: rows.flatMap(({ hostId, items }) => items.map(row => this.catalogSummary(hostId, row))) } };
   }
   async *participants(signal) {
     yield { hostId: 'local', online: true };
@@ -195,7 +224,9 @@ export class FederatedGateway {
         const error = hostConnectionError(result.error, target.hostId, this.hostNames.get(target.hostId));
         return error === result.error ? result : { ok: false, error: { code: error.code, message: error.message, details: error.details } };
       }
-      let value = this.result(target.hostId, endpoint, result.value, target.descriptor);
+      let value = endpoint === 'session/projections'
+        ? this.projection(target.hostId, result.value, target.descriptor)
+        : this.result(target.hostId, endpoint, result.value, target.descriptor);
       if (endpoint.startsWith('workspace/') && value) {
         for (const key of ['archivedSessionIds', 'pinnedSessionIds', 'workspaceIds']) {
           if (!Array.isArray(value[key])) continue;
@@ -284,8 +315,8 @@ export class FederatedGateway {
     if (endpoint.startsWith('workspace/') && value?.workspace) return { ...mapped, workspace: this.workspace({ hostId }, value.workspace) };
     return mapped;
   }
-  projection(hostId, value) {
-    const mapped = this.result(hostId, 'session/projections', value);
+  projection(hostId, value, descriptor) {
+    const mapped = this.result(hostId, 'session/projections', value, descriptor);
     const catalog = value?.values?.subagentCatalog;
     if (!Array.isArray(catalog)) return mapped;
     return { ...mapped, values: { ...mapped.values, subagentCatalog: catalog.map(child => child.mode === 'external' ? child : { ...child, id: this.identities.encode(hostId, 'session', child.id), ...(child.sessionId === undefined ? {} : { sessionId: this.identities.encode(hostId, 'session', child.sessionId) }) }) } };
