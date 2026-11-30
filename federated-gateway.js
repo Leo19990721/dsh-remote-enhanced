@@ -5,6 +5,7 @@ import { readRemoteFile, renderRemoteOffice } from './federated-files.js';
 import { stopRemoteChild } from './federated-child-control.js';
 import { hostConnectionError, retryableHostError, connectionIssue } from './federated-connection.js';
 import { forwardSubscriptionQuota, resolveRemoteQuotaPort } from './federated-quota.js';
+import { uploadLocalMentions } from './federated-mentions.js';
 
 const EMPTY = () => new AbortController().signal;
 export class FederatedGateway {
@@ -212,6 +213,9 @@ export class FederatedGateway {
     const target = this.input(endpoint, payload);
     const channel = await this.channel(target.hostId, peer, signal);
     try {
+      // Queued and steered new messages both use prompt. updateQueue only
+      // edits text or moves/removes an already admitted item; it cannot bind receipts.
+      if (target.hostId !== 'local' && endpoint === 'session/prompt') target.payload = await uploadLocalMentions(this, channel, target.payload, signal);
       const result = target.hostId !== 'local' && endpoint === 'subagents/interruptByUser'
         ? await stopRemoteChild(channel, target.payload.args.childSessionId, signal)
         : target.hostId !== 'local' && endpoint === 'workspaceFiles/readBytes'

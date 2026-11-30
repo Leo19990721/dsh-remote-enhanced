@@ -32,13 +32,21 @@ export function registerFederatedRoute(ctx, options) {
       if (String(request.headers['content-type'] || '').split(';', 1)[0].trim().toLowerCase() !== 'application/octet-stream') { response.writeHead(415); response.end(); return; }
       const stop = new AbortController(), active = AbortSignal.any([stop.signal, peer.signal, lifetime.signal]);
       const closed = () => stop.abort(); response.once('close', closed);
+      const sendUpload = result => {
+        if (active.aborted || response.destroyed) return;
+        response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        response.end(JSON.stringify(result));
+      };
       try {
-        const view = viewOf(url.searchParams.get('viewId'), peer);
+        // Only viewOf (before uploadForSession is entered) produces a retryable
+        // upload result. A downstream error must never be mistaken for admission.
+        let view;
+        try { view = viewOf(url.searchParams.get('viewId'), peer); }
+        catch (error) { sendUpload({ ok: false, error: failure(error) }); return; }
         const result = await uploadForSession(view.gateway, options.fileUploads, url.searchParams, request, AbortSignal.any([active, view.stop.signal]), peer);
-        response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); response.end(JSON.stringify(result));
-      } catch (error) {
-        if (!active.aborted) { response.writeHead(200, { 'Content-Type': 'application/json' }); response.end(JSON.stringify({ ok: false, error: failure(error) })); }
-      } finally { response.removeListener('close', closed); }
+        sendUpload(result.ok ? result : { ...result, error: uploadFailure(result.error) });
+      } catch (error) { sendUpload({ ok: false, error: uploadFailure(error) }); }
+      finally { response.removeListener('close', closed); }
       return;
     }
     if (endpoint === 'media' && request.method === 'GET') {
@@ -157,5 +165,11 @@ async function send(response, value, signal) {
   if (!response.write(JSON.stringify(value) + '\n')) await once(response, 'drain', { signal });
 }
 function failure(error) {
-  return { code: typeof error.code === 'string' ? error.code : 'session-hosts/unavailable', message: String(error.message || 'Session connection unavailable').slice(0, 500), details: error.details && typeof error.details === 'object' ? error.details : {} };
+  return { code: typeof error?.code === 'string' ? error.code : 'session-hosts/unavailable', message: String(error?.message || 'Session connection unavailable').slice(0, 500), details: error?.details && typeof error.details === 'object' ? error.details : {} };
+}
+function uploadFailure(error) {
+  const result = failure(error);
+  return result.code === 'session-hosts/view-expired' || result.message === 'VIEW_UNAVAILABLE'
+    ? { ...result, code: 'session-hosts/upload-interrupted', message: '附件上传已中断，请检查会话连接后重试。' }
+    : result;
 }

@@ -38,10 +38,7 @@ window.__ModuleLoader__.load({
           resourceCtx.effect(() => installSessionResources(resourceCtx, carrier, React, stop.signal), 'remote-workspaces: session resources');
         });
         for (const event of ['llm/adapters-updated', 'llm/models-updated', 'settings/document-updated', 'credentials/record-updated', 'credentials/reference-updated']) ctx.remote.$on(event, () => models.refresh());
-        const upload = ctx.fileUpload, originalPost = upload.post;
-        const post = request => carrier.postUpload(request);
-        upload.post = post;
-        ctx.effect(() => () => { if (upload.post === post) upload.post = originalPost; }, 'remote-workspaces: session attachments');
+        ctx.effect(() => installSessionUploadCarrier(ctx.fileUpload, carrier), 'remote-workspaces: session attachments');
         // Preserve the native folder component and every action. Only avoid
         // path-tree grouping, which would nest identically named computers,
         // and sync manual sidebar session order with each workspace's Host.

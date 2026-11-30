@@ -37,7 +37,12 @@ test('authenticated HTTP route drives native carrier calls and streams end to en
     async call(endpoint, payload) {
       calls.push([hostId, endpoint, payload]);
       if (endpoint === 'session/openWorkspacePath') return { ok: true, value: { opened: true } };
-      if (endpoint === 'remoteUploads/upload') return { ok: true, value: { status: 200, json: { ok: true, value: { receiptId: 'synthetic' } } } };
+      if (endpoint === 'remoteUploads/upload') {
+        const json = payload.args.payload.name === 'downstream.txt'
+          ? { ok: false, error: { code: 'session-hosts/view-expired', message: 'VIEW_UNAVAILABLE' } }
+          : { ok: true, value: { receiptId: 'synthetic' } };
+        return { ok: true, value: { status: 200, json } };
+      }
       return { ok: true, value: { sessionId: 's' } };
     },
     open(endpoint, _payload, signal) { return (async function* () {
@@ -126,6 +131,11 @@ test('authenticated HTTP route drives native carrier calls and streams end to en
     assert.equal(calls.at(-1)[1], 'remoteUploads/upload');
     assert.equal(calls.at(-1)[2].args.payload.sessionId, 's');
     assert.equal(Buffer.from(calls.at(-1)[2].args.payload.data, 'base64').toString(), 'synthetic bytes');
+    const viewBefore = carrier.viewId, callsBefore = calls.length;
+    const refused = await carrier.postUpload({ path: 'api/session/uploadFileBinary?' + new URLSearchParams({ sessionId: id, name: 'downstream.txt' }), headers: { 'content-type': 'application/octet-stream' }, body: new Blob(['synthetic bytes']) });
+    assert.equal(JSON.parse(refused.body).error.code, 'session-hosts/upload-interrupted');
+    assert.equal(carrier.viewId, viewBefore);
+    assert.equal(calls.length, callsBefore + 1, 'a failure after dispatch must not replay');
 
     currentHost = 'remote';
     const remoteClient = { typert: client.typert, connection: { rpc: { call: rpc } } };

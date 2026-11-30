@@ -1,5 +1,51 @@
 import { SessionStreams } from './client-streams.js';
 
+// Keep one dispatch point while other clients are still free to assign their
+// carrier. Use the Cordis service itself: successive ctx.fileUpload/post reads
+// may return different traceable proxies for the very same service and method.
+export function installSessionUploadCarrier(service, carrier) {
+  const upload = service[Symbol.for('cordis.original')] ?? service;
+  const own = Object.getOwnPropertyDescriptor(upload, 'post');
+  const original = upload.post;
+  if (typeof original !== 'function') return () => {};
+  if (own && (!own.configurable || !own.writable)) throw new Error('无法接管 DSH 附件上传：当前上传接口不可修改。');
+  let attached = true, delegate = original;
+  const previous = Symbol('previous post');
+  function wrap(fallback) {
+    const post = function (request, ...args) {
+      if (attached && isSessionUpload(request?.path)) return carrier.postUpload(request);
+      return Reflect.apply(fallback, this, [request, ...args]);
+    };
+    Object.defineProperty(post, previous, { value: fallback });
+    return post;
+  }
+  let dispatch = wrap(delegate);
+  const get = () => dispatch;
+  const set = next => {
+    if (next === dispatch || typeof next !== 'function') return;
+    // An ordinary plugin may save and restore a getter result (possibly a
+    // Cordis proxy). Restore its prior delegate, not another copy of our hook.
+    delegate = next[previous] ?? next;
+    dispatch = wrap(delegate);
+  };
+  Object.defineProperty(upload, 'post', { configurable: true, enumerable: own?.enumerable ?? true, get, set });
+  return () => {
+    attached = false;
+    if (Object.getOwnPropertyDescriptor(upload, 'post')?.get !== get) return;
+    if (delegate === original && !own) delete upload.post;
+    else Object.defineProperty(upload, 'post', { configurable: true, enumerable: true, writable: true, ...own, value: delegate });
+  };
+}
+
+function isSessionUpload(path) {
+  if (typeof path !== 'string') return false;
+  const base = globalThis.document?.baseURI ?? 'http://dsh.internal/';
+  try {
+    const url = new URL(path, base), native = new URL('api/session/uploadFileBinary', base);
+    return url.protocol === native.protocol && url.host === native.host && url.pathname === native.pathname && !!url.searchParams.get('sessionId');
+  } catch { return false; }
+}
+
 // Browser-side native Connection adapter. All existing generated APIs and
 // native stores keep their objects; only the physical carrier is different.
 export async function installSessionCarrier(ctx, { fetch: send = globalThis.fetch, signal } = {}) {
@@ -193,11 +239,37 @@ export async function installSessionCarrier(ctx, { fetch: send = globalThis.fetc
       }
     },
     async postUpload(request) {
-      const url = new URL(request.path, 'http://dsh.internal/');
-      url.searchParams.set('viewId', viewId);
-      const response = await send('dsh-session-hosts/upload?' + url.searchParams, { method: 'POST', headers: request.headers, body: request.body, credentials: 'same-origin', signal: AbortSignal.any([active, ...request.signal ? [request.signal] : []]), ...(request.body instanceof ReadableStream ? { duplex: 'half' } : {}) });
-      if (request.body instanceof Blob) request.onProgress?.({ loaded: request.body.size, total: request.body.size });
-      return { status: response.status, body: await response.text() };
+      const url = new URL(request.path, globalThis.document?.baseURI ?? 'http://dsh.internal/');
+      const body = request.body, stream = body instanceof ReadableStream;
+      const requestSignal = AbortSignal.any([active, ...request.signal ? [request.signal] : []]);
+      const post = async id => {
+        requestSignal.throwIfAborted();
+        url.searchParams.set('viewId', id);
+        const response = await send('dsh-session-hosts/upload?' + url.searchParams, { method: 'POST', headers: request.headers, body, credentials: 'same-origin', signal: requestSignal, ...(stream ? { duplex: 'half' } : {}) });
+        return { status: response.status, body: await response.text() };
+      };
+      // A stream cannot be re-read after fetch. Refresh its view before handing
+      // over the bytes; do not buffer the stream or replay an ambiguous result.
+      if (stream) await ensureView(requestSignal);
+      const previous = viewId;
+      let result = await post(previous);
+      const viewRejected = value => {
+        if (value.status !== 200) return false;
+        try { const parsed = JSON.parse(value.body); return parsed?.ok === false && expired(parsed); }
+        catch { return false; }
+      };
+      if (viewRejected(result)) {
+        if (!stream && (body instanceof Blob || ArrayBuffer.isView(body) || body instanceof ArrayBuffer || typeof body === 'string')) {
+          await renew(previous);
+          result = await post(viewId);
+        }
+        if (viewRejected(result)) {
+          const error = JSON.parse(result.body).error;
+          return { ...result, body: JSON.stringify({ ok: false, error: { ...error, message: '会话连接已更新，请重新选择附件后上传。' } }) };
+        }
+      }
+      if (result.status === 200 && body instanceof Blob) request.onProgress?.({ loaded: body.size, total: body.size });
+      return result;
     },
     async dispose() {
       if (disposed) return; disposed = true;
