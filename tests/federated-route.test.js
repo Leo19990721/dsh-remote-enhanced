@@ -11,9 +11,12 @@ import { carrierRegistry } from './carrier-fixture.js';
 test('authenticated HTTP route drives native carrier calls and streams end to end', { timeout: 5000 }, async () => {
   let route; const disposers = [];
   const peer = { principal: { kind: 'owner' }, signal: new AbortController().signal };
-  const calls = [], localCalls = [], workspaceStreams = [];
+  const calls = [], localCalls = [], workspaceStreams = [], quotaCalls = [];
+  const snapshot = { schemaVersion: 1, subscriptions: { label: 'fixture' } };
+  const otherOwner = { ...peer };
   const ctx = {
     connection: { admit: request => request.headers['x-test-owner'] === 'owner' ? { peer }
+      : request.headers['x-test-owner'] === 'other-owner' ? { peer: otherOwner }
       : request.headers['x-test-owner'] === 'guest' ? { peer: { ...peer, principal: { kind: 'test-guest' } } } : { rejection: 401 } },
     waterfall(event, input, next) {
       assert.equal(event, 'session-hosts/local-call');
@@ -52,7 +55,20 @@ test('authenticated HTTP route drives native carrier calls and streams end to en
   const diagnostics = registerFederatedRoute(ctx, {
     baseHost: () => currentHost, hosts: async () => [{ hostId: 'remote', name: 'Remote-PC', online: true }],
     local: owner => { assert.equal(owner, peer); return raw('local'); },
-    channels: { async retain(id) { return { ...raw(id), release: async () => {} }; } },
+    channels: { async retain(id) { return { ...raw(id), query: (run, signal) => run({ client: { async rpc(method, payload) {
+      quotaCalls.push([id, method, payload]);
+      switch (payload.op) {
+        case 'describe': return { ports: [48619] };
+        case 'http.open': return { status: payload.method === 'POST' ? 202 : 200, headers: [] };
+        case 'http.read': {
+          const request = quotaCalls.find(row => row[2].op === 'http.open' && row[2].id === payload.id)[2];
+          const data = request.method === 'POST' ? { accepted: true, refreshing: true, snapshot } : snapshot;
+          return { data: Buffer.from(JSON.stringify(data)).toString('base64'), done: true };
+        }
+        case 'close': return { closed: true };
+        default: assert.fail('unexpected quota request');
+      }
+    } } }, signal), release: async () => {} }; } },
     descriptor: endpoint => ({ parameters: [{ wire: 'request', source: 'json', codec: { jsonSchema: { type: 'object', properties: endpoint === 'session/openWorkspacePath'
       ? { path: { type: 'string' }, action: { type: 'string', const: 'reveal' } } : { sessionId: { type: 'string' } } } } }], result: {} }),
   });
@@ -72,6 +88,20 @@ test('authenticated HTTP route drives native carrier calls and streams end to en
     assert.deepEqual(diagnostics(), [{ sockets: 0, hosts: [] }]);
     assert.doesNotMatch(JSON.stringify(diagnostics()), /sessionId|viewId|title/);
     const id = 'dsh-peer:' + JSON.stringify(['remote', 'session', 's']);
+    const quotaPath = base + 'dsh-session-hosts/subscriptionQuota';
+    const postQuota = (who, viewId) => fetch(quotaPath, { method: 'POST', headers: { 'content-type': 'application/json', 'x-test-owner': who },
+      body: JSON.stringify({ type: 'client-request', rpcId: 'quota', method: 'subscriptionQuota', payload: { viewId, sessionId: id } }) });
+    assert.equal((await postQuota('guest', carrier.viewId)).status, 403);
+    assert.equal((await postQuota('unauthenticated', carrier.viewId)).status, 401);
+    for (const [who, view] of [['owner', 'unknown-view'], ['other-owner', carrier.viewId]]) {
+      const response = await postQuota(who, view);
+      assert.equal((await response.json()).result.error.code, 'session-hosts/view-expired');
+    }
+    assert.deepEqual(quotaCalls, []);
+    const value = { ok: true, hostId: 'remote', hostName: 'Remote-PC', isRemote: true, snapshot };
+    assert.deepEqual(await carrier.subscriptionQuota({ sessionId: id }), { ok: true, value });
+    assert.deepEqual(await carrier.subscriptionQuota({ sessionId: id, mode: 'refresh', provider: 'grok' }), { ok: true, value: { ...value, accepted: true, refreshing: true } });
+    assert.deepEqual(quotaCalls.map(([host, method, payload]) => [host, method, payload.op]), ['describe', 'http.open', 'http.read', 'close', 'describe', 'http.open', 'http.read', 'close'].map(op => ['remote', 'loopback.call', op]));
     const result = await client.connection.rpc.call('/api', 'session/rename', { args: { request: { sessionId: id } } });
     assert.equal(result.ok, true); assert.equal(calls[0][0], 'remote'); assert.equal(calls[0][2].args.request.sessionId, 's');
     assert.deepEqual(localCalls, [], 'remote calls never carry a local submission witness');

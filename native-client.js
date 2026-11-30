@@ -293,6 +293,7 @@ async function installSessionCarrier(ctx, { fetch: send = globalThis.fetch, sign
     previewFiles: (leaseId, signal) => wrappedOpen('/api', '$previewFiles', { leaseId }, signal || active),
     previewClose: leaseId => viewCall('previewClose', { leaseId }, AbortSignal.timeout(5000)),
     modelCatalog: (sessionId, signal) => viewCall('modelCatalog', { sessionId }, signal || active),
+    subscriptionQuota: (request, signal) => viewCall('subscriptionQuota', request, signal || active),
     async *status(signal) {
       const statusSignal = AbortSignal.any([active, ...signal ? [signal] : []]);
       while (!statusSignal.aborted) {
@@ -390,6 +391,74 @@ function installSessionModels(service, carrier, signal) {
     }
   };
   return dispose;
+}
+
+    const QUOTA_FAILURES = new Map([
+  ['HOST_OFFLINE', 'host-offline'], ['CONNECTION_FAILED', 'host-offline'], ['TRANSPORT_CLOSED', 'host-offline'],
+  ['hostOffline', 'host-offline'], ['connectionFailed', 'host-offline'], ['connectionInterrupted', 'host-offline'],
+  ['RPC_TIMEOUT', 'timeout'], ['TIMEOUT', 'timeout'], ['TimeoutError', 'timeout'], ['connectionTimeout', 'timeout'],
+]);
+
+function createRemoteSubscriptionQuota(carrier) {
+  const stop = new AbortController(), knownHostNames = new Map(), onlineByHost = new Map(), listeners = new Set();
+  function ownerOf(sessionId) {
+    let hostId = carrier.baseHost;
+    if (typeof sessionId === 'string' && sessionId.startsWith('dsh-peer:')) {
+      let tuple;
+      try { tuple = JSON.parse(sessionId.slice(9)); } catch {}
+      // A malformed address is not a local Session, even with a local baseHost.
+      hostId = Array.isArray(tuple) && tuple.every(part => typeof part === 'string' && part)
+        && (tuple.length === 2 || tuple.length === 3 && tuple[1] === 'session') ? tuple[0] : '';
+    }
+    return { hostId, isRemote: hostId !== 'local', hostName: knownHostNames.get(hostId) };
+  }
+  function notify() {
+    for (const listener of [...listeners]) if (listeners.has(listener)) {
+      try { listener(); } catch {} // A consumer must not break the Host status stream or quota call.
+    }
+  }
+  function remember(hostId, hostName) {
+    if (typeof hostName !== 'string' || !hostName || knownHostNames.get(hostId) === hostName) return false;
+    knownHostNames.set(hostId, hostName); return true;
+  }
+  function updateStatus({ hostId, online, hostName, catalogChanged }) {
+    if (stop.signal.aborted || !hostId || hostId === 'local') return;
+    let changed = remember(hostId, hostName);
+    if (!catalogChanged && typeof online === 'boolean' && onlineByHost.get(hostId) !== online) {
+      onlineByHost.set(hostId, online); changed = true;
+    }
+    if (changed) notify();
+  }
+  async function request(args, signal) {
+    const { hostId } = ownerOf(args.sessionId);
+    const active = AbortSignal.any([stop.signal, ...signal ? [signal] : []]);
+    const fail = error => ({ ok: false, ...ownerOf(args.sessionId), reason: active.reason?.name === 'TimeoutError' ? 'timeout'
+      : QUOTA_FAILURES.get(error?.details?.reason) || QUOTA_FAILURES.get(error?.code) || QUOTA_FAILURES.get(error?.name) || 'unavailable' });
+    if (!hostId || active.aborted) return fail();
+    try {
+      const result = await carrier.subscriptionQuota(args, active);
+      if (active.aborted) return fail();
+      if (!result?.ok || result.value?.hostId !== hostId) return fail(result?.error);
+      if (remember(hostId, result.value.hostName)) notify();
+      return result.value;
+    } catch (error) { return fail(error); }
+  }
+  return {
+    updateStatus,
+    dispose() { stop.abort(); listeners.clear(); knownHostNames.clear(); onlineByHost.clear(); },
+    service: {
+      ownerOf,
+      read: (sessionId, signal) => request({ sessionId, mode: 'read' }, signal),
+      refresh(sessionId, options = {}, signal) {
+        const { scope, provider } = options;
+        return request({ sessionId, mode: 'refresh', ...(scope ? { scope } : {}), ...(provider ? { provider } : {}) }, signal);
+      },
+      subscribe(listener) {
+        if (!stop.signal.aborted) listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+    },
+  };
 }
 
     // Keep a bounded set of actually viewed native bindings. An extra native
@@ -1493,6 +1562,9 @@ function installSessionResources(ctx, carrier, React, lifetime) {
         ctx.effect(() => installSessionResidency(ctx.sessions), 'remote-workspaces: recently viewed sessions');
         const models = installSessionModels(ctx.modelDirectories, carrier, stop.signal);
         ctx.effect(() => models, 'remote-workspaces: session model catalogs');
+        const quota = createRemoteSubscriptionQuota(carrier);
+        ctx.effect(() => quota.dispose, 'remote-workspaces: subscription quota lifetime');
+        ctx.provide('remoteSubscriptionQuota', quota.service);
         // Optional resource surfaces are composed by their original packages.
         ctx.inject(['remote.workspaceFiles', 'sidebarRight', 'sidebarRightTabs', 'resources', 'contextMenus', 'fileActions', 'fileDrag', 'shortcuts'], resourceCtx => {
           resourceCtx.effect(() => installSessionResources(resourceCtx, carrier, React, stop.signal), 'remote-workspaces: session resources');
@@ -1545,6 +1617,7 @@ function installSessionResources(ctx, carrier, React, lifetime) {
           const offline = new Set();
           try {
             for await (const status of carrier.status(stop.signal)) {
+              quota.updateStatus(status);
               if (!status.online) { offline.add(status.hostId); continue; }
               if (status.catalogChanged) { models.refresh(status.hostId); continue; }
               if (!offline.delete(status.hostId)) continue;

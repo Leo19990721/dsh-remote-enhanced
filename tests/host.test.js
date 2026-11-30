@@ -54,6 +54,12 @@ test('Remote 0.6.7 mounts the Session attach endpoint and keeps workspace RPC ow
   assert.deepEqual(JSON.parse(checked.body).result.value, await tool.execute({ action: 'selfCheck' }, { signal }));
   assert.equal((await request('member', 'selfCheck')).code, 403);
 });
+test('invalid quota port configuration fails before registering Host resources', async () => {
+  for (const remoteQuotaPort of [null, '48619', 1023, 65536, 48619.5, NaN]) {
+    await assert.rejects(apply({}, { remoteQuotaPort }), /remoteQuotaPort must be an integer between 1024 and 65535/);
+  }
+});
+
 test('profile location follows the operating computer instead of a copied old path', async () => {
   for (const dir of ['C:/Users/another-user/.dsh/profiles/desktop', 'D:/Harness Data/profiles/work']) {
     assert.equal(adapter.remoteProfileDirectory({ get: name => name === 'profileContext' ? { dir } : undefined }, { profileDirectory: 'C:/old-computer/profile' }), dir);

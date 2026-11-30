@@ -54,7 +54,7 @@ export function registerFederatedRoute(ctx, options) {
       } finally { response.removeListener('close', closed); }
       return;
     }
-    if (request.method !== 'POST' || !['attach', 'ping', 'call', 'stream', 'close', 'workspaceOrderView', 'modelCatalog', 'previewOpen', 'previewClose', 'previewFileClaim'].includes(endpoint)) { response.writeHead(404); response.end(); return; }
+    if (request.method !== 'POST' || !['attach', 'ping', 'call', 'stream', 'close', 'workspaceOrderView', 'modelCatalog', 'subscriptionQuota', 'previewOpen', 'previewClose', 'previewFileClaim'].includes(endpoint)) { response.writeHead(404); response.end(); return; }
     if (String(request.headers['content-type'] || '').split(';', 1)[0].trim().toLowerCase() !== 'application/json') { response.writeHead(415); response.end(); return; }
     let message;
     try { message = await readMessage(request); }
@@ -90,6 +90,7 @@ export function registerFederatedRoute(ctx, options) {
           result = { ok: true, value: view.previews.claimFileAction(args.leaseId, args.actionId) };
         }
         else if (endpoint === 'modelCatalog') result = await view.gateway.modelCatalog(args.sessionId, AbortSignal.any([signal, view.stop.signal]), peer);
+        else if (endpoint === 'subscriptionQuota') result = await view.gateway.subscriptionQuota(args, AbortSignal.any([signal, view.stop.signal]), peer);
         else {
           if (typeof args.endpoint !== 'string' || !/^(\$events(?:\/result)?|\$hostStatus|\$previewFiles|[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_$.-]+)$/.test(args.endpoint)) throw new Error('ENDPOINT_REQUIRED');
           const active = AbortSignal.any([signal, view.stop.signal]);

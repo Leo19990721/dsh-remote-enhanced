@@ -6,9 +6,11 @@ import { registerFederatedRoute } from './federated-route.js';
 import { checkSessionResources } from './federated-resource-check.js';
 import { registerChildControl } from './federated-child-control.js';
 import { assertInstallation, selfCheck } from './federated-health.js';
+import { resolveRemoteQuotaPort } from './federated-quota.js';
 export const inject = ['connection', 'webServer', 'workspaceRegistry', 'sessionController', 'remoteAccess', 'dshRemoteClient', 'tools', 'typert', 'fileUploads', 'commands', 'subagents'];
 export const RPC_CHANNEL = '/dsh-remote-workspaces';
 export async function apply(ctx, config = {}) {
+  const remoteQuotaPort = resolveRemoteQuotaPort(config.remoteQuotaPort);
   const installation = await assertInstallation(ctx);
   registerChildControl(ctx);
   const federation = createFederatedRuntime(ctx);
@@ -18,7 +20,7 @@ export async function apply(ctx, config = {}) {
   const resources = { ...federation, createPreview: loadLoopbackPreview({ onFailure: value => {
     previewFailures.push({ at: Date.now(), ...value }); if (previewFailures.length > 8) previewFailures.shift();
   } }) };
-  const views = registerFederatedRoute(ctx, { ...resources, filePreviewTargets: config.filePreviewTargets, WebSocketServer: loadWebSocketServer() });
+  const views = registerFederatedRoute(ctx, { ...resources, filePreviewTargets: config.filePreviewTargets, remoteQuotaPort, WebSocketServer: loadWebSocketServer() });
   const catalog = new UnifiedCatalog(ctx, { readRemote });
   const lifetime = new AbortController();
   ctx.effect(() => () => lifetime.abort(), 'remote-workspaces: lifetime');

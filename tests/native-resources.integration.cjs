@@ -44,7 +44,9 @@ const { once } = require('node:events');
     throw new Error('Unexpected synthetic endpoint ' + endpoint);
   }, release: async () => releases.push(host) });
   let route, upgrade; const cleanup = [];
-  const hostCtx = { connection: { admit: req => req.headers['x-owner'] === 'yes' ? { peer } : { rejection: 401 } }, webServer: { register(value) { route = value; return () => {}; }, registerUpgrade(value) { upgrade = value; return () => {}; } }, effect(fn) { const result = fn(); if (typeof result === 'function') cleanup.push(result); else cleanup.push(...result); } };
+  const hostCtx = { connection: { admit: req => req.headers['x-owner'] === 'yes' ? { peer } : { rejection: 401 } }, webServer: { register(value) { route = value; return () => {}; }, registerUpgrade(value) { upgrade = value; return () => {}; } }, effect(fn) { const result = fn(); if (typeof result === 'function') cleanup.push(result); else cleanup.push(...result); },
+    waterfall(event, input, next) { assert.equal(event, 'session-hosts/local-call'); assert.equal(input.peer, peer); return next(); },
+  };
   registerFederatedRoute(hostCtx, { WebSocketServer, filePreviewTargets: [{ hostId: 'pc', port: 41788, path: '/' }], createPreview: (client, options) => new LoopbackPreview(client, WebSocketServer, options), baseHost: () => 'local', local: () => raw('local'), channels: { retain: async () => raw('pc') }, hosts: async () => [{ hostId: 'pc', name: 'PC', online: true }], descriptor: endpoint => descriptors.get(endpoint), officeKit: { convert: async (request, active) => { const data = await request.source.read(active, 100 * 1024 * 1024); assert.deepEqual(data.bytes, file); return { pdf: new Uint8Array([37, 80, 68, 70]), missingFonts: [], generation: 'kit' }; } } });
   const server = createServer((req, res) => { void route.handler(req, res).catch(error => res.destroy(error)); });
   server.on('upgrade', (req, socket, head) => upgrade.handler(req, socket, head)); server.listen(0, '127.0.0.1'); await once(server, 'listening');

@@ -6,6 +6,7 @@ window.__ModuleLoader__.load({
     /* STREAMS */
     /* CARRIER */
     /* MODELS */
+    /* QUOTA */
     /* RESIDENCY */
     /* SESSION_ORDER */
     /* BROWSER */
@@ -29,6 +30,9 @@ window.__ModuleLoader__.load({
         ctx.effect(() => installSessionResidency(ctx.sessions), 'remote-workspaces: recently viewed sessions');
         const models = installSessionModels(ctx.modelDirectories, carrier, stop.signal);
         ctx.effect(() => models, 'remote-workspaces: session model catalogs');
+        const quota = createRemoteSubscriptionQuota(carrier);
+        ctx.effect(() => quota.dispose, 'remote-workspaces: subscription quota lifetime');
+        ctx.provide('remoteSubscriptionQuota', quota.service);
         // Optional resource surfaces are composed by their original packages.
         ctx.inject(['remote.workspaceFiles', 'sidebarRight', 'sidebarRightTabs', 'resources', 'contextMenus', 'fileActions', 'fileDrag', 'shortcuts'], resourceCtx => {
           resourceCtx.effect(() => installSessionResources(resourceCtx, carrier, React, stop.signal), 'remote-workspaces: session resources');
@@ -81,6 +85,7 @@ window.__ModuleLoader__.load({
           const offline = new Set();
           try {
             for await (const status of carrier.status(stop.signal)) {
+              quota.updateStatus(status);
               if (!status.online) { offline.add(status.hostId); continue; }
               if (status.catalogChanged) { models.refresh(status.hostId); continue; }
               if (!offline.delete(status.hostId)) continue;

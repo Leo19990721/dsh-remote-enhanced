@@ -2,7 +2,7 @@
 
 在 DSH 原生工作区列表中并列显示本机和已授权远端电脑的文件夹。打开会话后，请求始终交给会话所属的 Host（运行该会话的电脑），保留各自的草稿和运行状态。切换会话沿用原生界面，不切换 Remote 全局目标、不整页刷新。
 
-当前版本为 **0.1.13**，包名为 `@local/dsh-remote-enhanced`，`private: true`。增强包不声明 `engines.dsh`，对 `ds-harness-remote` 的 peer 要求为 `*`。自检只报告 DSH 和 Remote 的版本号，不按版本拦截；实际仍需启用原版 Remote，并具备所用功能要求的原生连接接口。原版 Remote 自身的兼容声明不变。升级 DSH 或 Remote 后，请先在自己的设备组合上验证。开发和测试使用 **Node.js 24 及以上、pnpm 11.28.5**。
+当前版本为 **0.1.14**，包名为 `@local/dsh-remote-enhanced`，`private: true`。增强包不声明 `engines.dsh`，对 `ds-harness-remote` 的 peer 要求为 `*`。自检只报告 DSH 和 Remote 的版本号，不按版本拦截；实际仍需启用原版 Remote，并具备所用功能要求的原生连接接口。原版 Remote 自身的兼容声明不变。升级 DSH 或 Remote 后，请先在自己的设备组合上验证。开发和测试使用 **Node.js 24 及以上、pnpm 11.28.5**。
 
 ## 安装
 
@@ -37,7 +37,9 @@
 
 ## 配置
 
-[默认配置](./cordis.patch.yml) 的 `filePreviewTargets` 为 `[]`，不预设 Host、端口或本机路径。profile 目录由当前 DSH 的 `profileContext` 提供，不需要设置 `DSH_PROFILE_DIR`，也不要复制其他电脑的 profile 路径。
+[默认配置](./cordis.patch.yml) 的 `filePreviewTargets` 为 `[]`，不预设网页的 Host、端口或路径。profile 目录由当前 DSH 的 `profileContext` 提供，不需要设置 `DSH_PROFILE_DIR`，也不要复制其他电脑的 profile 路径。
+
+**跨机订阅额度。** 在运行会话的电脑上启用支持远程额度的 Subscriptions Enhanced，并在该电脑的原版 Remote 设置中把 `48619` 加入 `loopback.ports`。如果额度服务改用了其他端口，在观看端的 Remote Enhanced 插件配置中设置同一 `remoteQuotaPort`（1024–65535 的整数），并在目标电脑放行该端口。显示和刷新的都是会话所属电脑的脱敏额度；远端不可用时不会拿本机的额度代替。
 
 如果整理地图网页支持 `/open` 文件动作，可在 DSH 插件设置中为单个 Host、端口和网页路径开启文件预览入口。先把下面的 Host ID 占位符换成自己已授权设备的真实 ID，再填入实际网页端口和路径。DSH 插件配置覆盖会替换该条目的完整 `config`，编辑时保留自己的其他设置。
 

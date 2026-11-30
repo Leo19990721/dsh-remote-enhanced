@@ -25,6 +25,22 @@ const { once } = require('node:events');
   const descriptors = new Map(remotes.flatMap(row => row.descriptors.map(d => [d.namespace + '/' + d.method, d])));
   const calls = [], sockets = [], ownerStop = new AbortController();
   const owner = { principal: { kind: 'owner' }, signal: ownerStop.signal };
+  const quotaCalls = [], handles = new Map(), closedHandles = [];
+  const snapshot = { schemaVersion: 1, generatedAt: '2026-11-30T12:00:00.000Z', refreshing: false,
+    antigravity: { status: 'ok', busy: false, failed: false, quota: { fetchedAt: '2026-11-30T12:00:00.000Z', credits: { remaining: 42 },
+      windows: [{ group: 'Gemini', label: 'Weekly limit', remainingPercent: 95, resetAt: '2026-12-01T12:00:00.000Z' }] } },
+    subscriptions: { busy: false, providers: ['codex', 'claude', 'grok', 'copilot'].map(provider => ({ provider, accounts: [] })) } };
+  const quotaRpc = async (method, args) => {
+    assert.equal(method, 'loopback.call'); quotaCalls.push(args);
+    if (args.op === 'describe') return { ports: [48619] };
+    if (args.op === 'http.open') {
+      handles.set(args.id, args.method === 'POST' ? { accepted: true, refreshing: true, snapshot: { ...snapshot, refreshing: true } } : snapshot);
+      return { status: args.method === 'POST' ? 202 : 200, headers: [] };
+    }
+    if (args.op === 'http.read') return { data: Buffer.from(JSON.stringify(handles.get(args.id))).toString('base64'), done: true };
+    if (args.op === 'close') { assert.equal(handles.delete(args.id), true); closedHandles.push(args.id); return { closed: true }; }
+    assert.fail('unexpected quota RPC');
+  };
   let remoteOnline = true, remoteGeneration = 0, catalogFailures = 0, lateCatalog = false;
   const drops = new Set();
   const raw = hostId => ({
@@ -60,7 +76,10 @@ const { once } = require('node:events');
   host.connection = { admit: () => ({ peer: owner }) };
   host.webServer = { register(route) { routes.set(route.path, route); return () => routes.delete(route.path); }, registerUpgrade(route) { upgrades.set(route.path, route); return () => upgrades.delete(route.path); } };
   let inspectViews;
-  const hostFiber = host.plugin({ apply(ctx) { inspectViews = registerFederatedRoute(ctx, { WebSocketServer, baseHost: () => 'remote', local: () => raw('local'), hosts: async () => [{ hostId: 'remote', name: 'Remote-PC', online: remoteOnline }], channels: { async retain() { return { ...raw('remote'), release: async () => {} }; } }, descriptor: endpoint => descriptors.get(endpoint) }); } });
+  const hostFiber = host.plugin({ apply(ctx) { inspectViews = registerFederatedRoute(ctx, { WebSocketServer, baseHost: () => 'remote', local: () => raw('local'), hosts: async () => [{ hostId: 'remote', name: 'Remote-PC', online: remoteOnline }], channels: { async retain(hostId) {
+    assert.equal(hostId, 'remote');
+    return { ...raw('remote'), query: (run, signal) => run({ client: { rpc: quotaRpc } }, signal), release: async () => {} };
+  } }, descriptor: endpoint => descriptors.get(endpoint) }); } });
   await hostFiber.inertia; assert.equal(hostFiber.state, 2);
   const server = createServer((req, res) => {
     const route = [...routes.values()].find(row => req.url.startsWith(row.path + '/'));
@@ -136,8 +155,40 @@ const { once } = require('node:events');
     catalogFailures = 2;
     let factory;
     vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../native-client.js'), 'utf8'), { window: { __ModuleLoader__: { load(row) { factory = row.factory; } } }, console, queueMicrotask, AbortController, AbortSignal, setTimeout, clearTimeout, Symbol, Promise, crypto: require('node:crypto').webcrypto, fetch: (url, init) => fetch(new URL(url, base), init), TextDecoder, URL, Blob, ReadableStream, JSON, Object, Error });
+    const quotaServices = []; let quotaNotices = 0, quotaDisposals = 0, detachedNotices = 0;
+    const quotaConsumer = ctx.plugin({ apply(scope) {
+      scope.inject(['remoteSubscriptionQuota'], injected => {
+        const service = injected.get('remoteSubscriptionQuota');
+        assert.equal(service, injected.remoteSubscriptionQuota);
+        quotaServices.push(service);
+        const unsubscribe = service.subscribe(() => quotaNotices++);
+        injected.effect(() => () => { unsubscribe(); quotaDisposals++; });
+      });
+    } }); fibers.push(quotaConsumer); await quotaConsumer.inertia;
+    assert.equal(ctx.get('remoteSubscriptionQuota'), undefined);
+    assert.equal(quotaServices.length, 0);
     clientEntry = ctx.plugin(factory(id => modules[id] || (() => { throw new Error('Unexpected client module ' + id); })()));
     phase = 'production client activation'; await bounded(clientEntry.inertia); assert.equal(clientEntry.state, 2);
+    phase = 'optional quota service install and exact remote responses';
+    await wait(() => quotaServices.length === 1 && quotaNotices >= 1);
+    const quota = ctx.get('remoteSubscriptionQuota');
+    assert.equal(quota, quotaServices[0]);
+    const remoteId = 'dsh-peer:["remote","same"]', localQuotaId = 'dsh-peer:["local","session","same"]';
+    assert.deepEqual({ ...quota.ownerOf('same') }, { hostId: 'remote', isRemote: true, hostName: undefined });
+    assert.deepEqual({ ...quota.ownerOf(localQuotaId) }, { hostId: 'local', isRemote: false, hostName: undefined });
+    const beforeRead = quotaNotices;
+    const value = { ok: true, hostId: 'remote', hostName: 'Remote-PC', isRemote: true, snapshot };
+    assert.deepEqual(await quota.read(remoteId), value);
+    assert.equal(quotaNotices, beforeRead + 1, 'learning the Host name notifies the consumer');
+    assert.equal(quota.ownerOf('same').hostName, 'Remote-PC');
+    assert.deepEqual(await quota.refresh('same', { scope: 'antigravity', provider: 'antigravity' }), { ...value, accepted: true, refreshing: true, snapshot: { ...snapshot, refreshing: true } });
+    assert.deepEqual(await quota.read(localQuotaId), { ok: false, hostId: 'local', isRemote: false, reason: 'local-session' });
+    assert.equal(quotaNotices, beforeRead + 1, 'a known Host name is not republished');
+    assert.deepEqual(quotaCalls.map(args => args.op), ['describe', 'http.open', 'http.read', 'close', 'describe', 'http.open', 'http.read', 'close']);
+    assert.deepEqual(quotaCalls.filter(args => args.op === 'http.open').map(args => [args.method, args.path]), [['GET', '/quota'], ['POST', '/quota/refresh']]);
+    assert.deepEqual(JSON.parse(Buffer.from(quotaCalls[5].body, 'base64')), { scope: 'antigravity', provider: 'antigravity' });
+    assert.equal(handles.size, 0); assert.equal(new Set(closedHandles).size, 2);
+    const stopDetached = quota.subscribe(() => detachedNotices++); stopDetached();
     phase = 'native workspace migration';
     await sessions.refresh();
     await wait(() => ctx.get('workspaces').list.getSnapshot().items.length === 2);
@@ -151,11 +202,13 @@ const { once } = require('node:events');
     assert.equal(a.store.getSnapshot().groups[0].id, 'remote'); assert.equal(b.store.getSnapshot().groups[0].id, 'local');
     const localFollowCount = () => calls.filter(row => row[0] === 'local' && row[1] === 'session/follow').length;
     const localCount = localFollowCount();
+    const beforeOffline = quotaNotices;
     remoteOnline = false; for (const drop of drops) drop();
-    await wait(() => binding.session.getSnapshot().openError !== null);
+    await wait(() => binding.session.getSnapshot().openError !== null && quotaNotices === beforeOffline + 1);
     assert.equal(local.binding.session.getSnapshot().openError, null);
     remoteOnline = true; remoteGeneration++;
-    await wait(() => binding.session.getSnapshot().openState === 'open');
+    await wait(() => binding.session.getSnapshot().openState === 'open' && quotaNotices === beforeOffline + 2);
+    assert.equal(detachedNotices, 0, 'unsubscribe prevents offline and recovery notifications');
     assert.equal(sessions.binding('same'), binding);
     assert.equal(localFollowCount(), localCount);
     assert.equal(binding.session.getSnapshot().openError, null);
@@ -190,15 +243,27 @@ const { once } = require('node:events');
     await a.catalog.load();
     const retainedAcrossReload = sessions.retain('same', { source: 'mainView' }); await retainedAcrossReload.ready;
     phase = 'production client unload';
+    let staleNotices = 0;
+    quota.subscribe(() => staleNotices++);
     await bounded(clientEntry.dispose());
+    assert.equal(ctx.get('remoteSubscriptionQuota'), undefined);
+    assert.equal(quotaDisposals, 1, 'Cordis disposes an injected consumer automatically');
+    const beforeDisposedRead = quotaCalls.length;
+    assert.equal((await quota.read('same')).reason, 'unavailable');
+    assert.equal(quotaCalls.length, beforeDisposedRead, 'a stale service cannot dispatch after dispose');
     phase = 'production client reactivation';
     clientEntry = ctx.plugin(factory(id => modules[id] || (() => { throw new Error('Unexpected client module ' + id); })()));
     await bounded(clientEntry.inertia);
-    phase = 'reactivated workspace follow';
-    await wait(() => inspectViews().flatMap(view => view.hosts).some(row => row.hostId === 'remote' && row.workspaceRows === 1));
+    phase = 'reactivated workspace follow and service reinjection';
+    await wait(() => quotaServices.length === 2 && inspectViews().flatMap(view => view.hosts).some(row => row.hostId === 'remote' && row.workspaceRows === 1));
     assert.equal(sessions.binding('same'), beforeEviction);
+    assert.notEqual(quotaServices[1], quota);
+    assert.equal(ctx.get('remoteSubscriptionQuota'), quotaServices[1]);
+    assert.equal(quotaServices[1].ownerOf('same').hostName, undefined);
+    assert.deepEqual(await quotaServices[1].read('same'), value);
+    assert.equal(staleNotices, 0, 'old listeners do not survive reactivation');
     retainedAcrossReload.release();
-    console.log('PASS installed native migration, resident return, model isolation, remote-only history recovery, evicted browser-view reconnect and plugin reactivation');
+    console.log('PASS installed native migration, resident return, model isolation, remote-only history recovery, evicted browser-view reconnect, quota service read/refresh/disposal and plugin reactivation');
   } catch (error) {
     console.error('Native mux failure phase:', phase, error?.stack || error?.message || String(error)); throw error;
   } finally {

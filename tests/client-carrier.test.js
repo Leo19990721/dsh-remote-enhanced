@@ -33,6 +33,25 @@ test('connection guidance uses the current UI language for calls and streams', a
     await assert.rejects(stream.next(), error => /Remote-PC: Check Remote/.test(error.message) && error.code === 'CONNECTION_FAILED');
   } finally { await carrier.dispose(); }
 });
+test('subscription quota uses the addressed view and the supplied signal without native fallback or replay', async () => {
+  const calls = [], requestSignal = new AbortController().signal;
+  const ctx = { typert: carrierRegistry(), connection: { rpc: { async call(channel, endpoint, payload, signal) {
+    calls.push({ channel, endpoint, payload, signal });
+    if (endpoint === 'attach') return { ok: true, value: { viewId: 'quota-view', baseHost: 'remote' } };
+    if (endpoint === 'subscriptionQuota') return { ok: true, value: { ok: false, reason: 'host-offline' } };
+    return { ok: true };
+  } } } };
+  const carrier = await installSessionCarrier(ctx);
+  try {
+    const request = { sessionId: 'ordinary-id', mode: 'refresh', provider: 'claude' };
+    assert.deepEqual(await carrier.subscriptionQuota(request, requestSignal), { ok: true, value: { ok: false, reason: 'host-offline' } });
+    assert.deepEqual(calls.slice(1), [{ channel: '/dsh-session-hosts', endpoint: 'subscriptionQuota', payload: { ...request, viewId: 'quota-view' }, signal: requestSignal }]);
+    await carrier.subscriptionQuota({ sessionId: 'ordinary-id', mode: 'read' });
+    assert.ok(calls[2].signal instanceof AbortSignal, 'omitting the signal uses the carrier lifetime');
+  } finally { await carrier.dispose(); }
+  assert.equal(calls[2].signal.aborted, true);
+});
+
 test('failed attach leaves native transport untouched', async () => {
   const call = async () => ({ ok: false, error: { message: 'Unavailable' } }), ctx = { typert: carrierRegistry(), connection: { rpc: { call } } };
   await assert.rejects(installSessionCarrier(ctx), /Unavailable/);

@@ -4,11 +4,12 @@ import { FederatedEvents } from './federated-events.js';
 import { readRemoteFile, renderRemoteOffice } from './federated-files.js';
 import { stopRemoteChild } from './federated-child-control.js';
 import { hostConnectionError, retryableHostError, connectionIssue } from './federated-connection.js';
+import { forwardSubscriptionQuota, resolveRemoteQuotaPort } from './federated-quota.js';
 
 const EMPTY = () => new AbortController().signal;
 export class FederatedGateway {
-  constructor({ local, channels, hosts, descriptor, officeKit, baseHost = 'local', lifetime = EMPTY() }) {
-    Object.assign(this, { local, channels, hosts, descriptor, officeKit, baseHost, lifetime });
+  constructor({ local, channels, hosts, descriptor, officeKit, baseHost = 'local', lifetime = EMPTY(), remoteQuotaPort }) {
+    Object.assign(this, { local, channels, hosts, descriptor, officeKit, baseHost, lifetime, remoteQuotaPort: resolveRemoteQuotaPort(remoteQuotaPort) });
     this.identities = new SurfaceIdentities(baseHost);
     this.events = new FederatedEvents(this);
     this.hostNames = new Map();
@@ -327,6 +328,9 @@ export class FederatedGateway {
     const channel = await this.channel(target.hostId, peer, signal);
     try { return await channel.call('session/modelCatalog', { args: {} }, signal); }
     finally { await channel.release?.(); }
+  }
+  subscriptionQuota(args, signal, peer) {
+    return forwardSubscriptionQuota(this, args, signal, peer);
   }
   frame(host, endpoint, frame, descriptor) {
     if (host.hostId === this.baseHost && host.hostId === 'local') return frame;
