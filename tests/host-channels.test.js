@@ -72,6 +72,23 @@ test('unavailable remote cannot fall through to another carrier', async () => {
   await channels.dispose();
 });
 
+test('local hostId is rejected with local_* session tool guidance while keeping the Remote Host prefix', async () => {
+  const { channels, calls } = fixture();
+  await assert.rejects(
+    channels.retain('local'),
+    error => {
+      assert.ok(error.message.startsWith('Remote Host identity required'));
+      assert.equal(error.message, 'Remote Host identity required; use local_* session tools for hostId="local"');
+      return true;
+    },
+  );
+  for (const invalid of ['', null, undefined, 123]) {
+    await assert.rejects(channels.retain(invalid), { message: 'Remote Host identity required' });
+  }
+  assert.deepEqual(calls, []);
+  await channels.dispose();
+});
+
 test('normal Remote tools can share an independently held Host without replacing it', async () => {
   const { channels, runtime, calls } = fixture();
   const undo = channels.shareTools();

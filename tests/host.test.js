@@ -48,6 +48,24 @@ test('Remote 0.6.7 mounts the Session attach endpoint and keeps workspace RPC ow
   const allowed = JSON.parse((await request('owner')).body).result;
   const same = await tool.execute({ action: 'status' }, { signal });
   assert.equal(allowed.ok, true); assert.deepEqual(allowed.value, same);
+  for (const snippet of [
+    'hostId: "local"',
+    'remote_send_message',
+    'remote_read_session',
+    'remote_wait_sessions',
+    'remote_interrupt_session',
+    'local_list_sessions',
+    'local_read_session',
+    'local_create_session',
+    'local_send_message',
+    'local_wait_sessions',
+    'local_interrupt_session',
+    'local_get_operation',
+    'send_message',
+  ]) {
+    assert.ok(tool.description.includes(snippet), `remote_workspaces description must mention ${snippet}`);
+  }
+  assert.match(tool.parameters.properties.hostId.description, /local_\*/);
   ctx.dshRemoteClient.devices = async () => [];
   const checked = await request('owner', 'selfCheck');
   assert.equal(checked.code, 200);

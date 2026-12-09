@@ -46,7 +46,8 @@ export class HostChannels {
   async retain(hostId, signal) {
     signal?.throwIfAborted();
     if (this.closed) throw new Error('Host channels disposed');
-    if (typeof hostId !== 'string' || !hostId || hostId === 'local') throw new Error('Remote Host identity required');
+    if (hostId === 'local') throw new Error('Remote Host identity required; use local_* session tools for hostId="local"');
+    if (typeof hostId !== 'string' || !hostId) throw new Error('Remote Host identity required');
     let entry = this.entries.get(hostId);
     if (entry?.stop.signal.aborted) {
       await waitFor(entry.finished, signal);

@@ -1,3 +1,5 @@
+// Read-only catalog identifier for this machine; never pass "local" to remote_* tools
+// (use local_* cross-session tools for sibling sessions on this machine, or send_message for this session's subagent tree).
 const LOCAL = 'local';
 export class CatalogError extends Error {
   constructor(code) { super(code); this.code = code; }
