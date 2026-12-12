@@ -26,22 +26,23 @@ const manifest = require('../package.json');
   try {
     const remote = join(dir, 'node_modules', 'ds-harness-remote');
     await mkdir(remote, { recursive: true });
-    await writeFile(join(remote, 'package.json'), JSON.stringify({ name: 'ds-harness-remote', version: '0.6.7' }));
+    await writeFile(join(remote, 'package.json'), JSON.stringify({ name: 'ds-harness-remote', version: '0.6.10' }));
     const { assertInstallation, selfCheck } = await import('../federated-health.js');
     let peerVersion = installed;
+    const runtime = {
+      gatewaySwitch: { local() {} }, withToolRemote() {}, remoteTypertGateway() {},
+      devices: async () => [{ deviceId: 'fixture', online: true, clientVersion: '0.6.10', harnessVersion: peerVersion }],
+    };
     const ctx = {
-      get: name => name === 'profileContext' ? { dir, installAnchor } : undefined,
-      dshRemoteClient: {
-        gatewaySwitch: { local() {} }, withToolRemote() {}, remoteTypertGateway() {},
-        devices: async () => [{ deviceId: 'fixture', online: true, clientVersion: '0.6.5', harnessVersion: peerVersion }],
-      },
+      get: name => name === 'profileContext' ? { dir, installAnchor } : name === 'dsHarnessRemoteClient' ? runtime : undefined,
+      dsHarnessRemoteClient: runtime,
     };
     const health = await assertInstallation(ctx);
     assert.deepEqual(health.checks.find(row => row.id === 'dshVersion'), {
       id: 'dshVersion', state: 'pass', actual: installed,
     });
     assert.deepEqual(health.checks.find(row => row.id === 'remoteVersion'), {
-      id: 'remoteVersion', state: 'pass', actual: '0.6.7',
+      id: 'remoteVersion', state: 'pass', actual: '0.6.10',
     });
     for (const version of comparisons) {
       assert.equal(boot.evaluatePluginCompatibility(manifest, {}, version), undefined, version);
@@ -49,7 +50,7 @@ const manifest = require('../package.json');
       const result = await selfCheck(ctx, {}, {}, new AbortController().signal);
       assert.deepEqual(result.local, health);
       assert.deepEqual(result.hosts[0].checks.find(row => row.id === 'remoteVersion'), {
-        id: 'remoteVersion', state: 'pass', actual: '0.6.5',
+        id: 'remoteVersion', state: 'pass', actual: '0.6.10',
       });
       assert.deepEqual(result.hosts[0].checks.find(row => row.id === 'dshVersion'), {
         id: 'dshVersion', state: 'pass', actual: version,

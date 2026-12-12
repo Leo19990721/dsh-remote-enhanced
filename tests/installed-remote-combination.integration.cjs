@@ -1,0 +1,450 @@
+// Opt-in end-to-end verification against the actually installed ds-harness-remote
+// package (read-only). Verifies: (1) Cordis service resolution & activation,
+// (2) workspaces & sessions catalog/streams, (3) files & loopback resources,
+// (4) terminal attach/watch/ownership, and (5) disconnect & no-replay.
+// Never mutates DSH_PROFILE_DIR, desktop state, or remote hosts.
+const assert = require('node:assert/strict');
+const { createServer } = require('node:http');
+const { createRequire } = require('node:module');
+const { mkdtemp, rm } = require('node:fs/promises');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { pathToFileURL } = require('node:url');
+
+function createPair(hostGateway, { capabilities = ['harness.remote.v3', 'harness.terminal.v1'], loopback, terminalOwners = new Map() } = {}) {
+  return async (remote, options = {}) => {
+    const eventListeners = new Set();
+    const closeListeners = new Set();
+    let closed = false;
+    const bridge = new remote.HarnessRemoteBridge(
+      hostGateway,
+      async (event, data) => {
+        if (closed) return;
+        for (const fn of eventListeners) fn({ event, data });
+      },
+      undefined,
+      options.harnessVersion ?? '0.2.2-rc.5',
+    );
+    bridge.terminal.enabled = () => options.terminalEnabled !== false;
+    bridge.terminal.deviceId = options.clientDeviceId ?? 'client-a';
+    bridge.terminal.owners = terminalOwners;
+
+    const rpcClient = {
+      async rpc(method, params, signal) {
+        signal?.throwIfAborted();
+        if (closed) throw Object.assign(new Error('transport closed'), { code: 'TRANSPORT_CLOSED' });
+        if (method === 'harness.transport.describe') return { capabilities };
+        if (method === 'harness.remote.call') return bridge.call(params);
+        if (method === 'harness.remote.stream.open') return bridge.openStream(params);
+        if (method === 'harness.remote.stream.close') return bridge.closeStream(params);
+        if (method === 'loopback.call' && loopback) return loopback(params, signal);
+        throw Object.assign(new Error(`Unexpected RPC: ${method}`), { code: 'METHOD_NOT_FOUND' });
+      },
+      onEvent(fn) { eventListeners.add(fn); return () => eventListeners.delete(fn); },
+      onClose(fn) { closeListeners.add(fn); return () => closeListeners.delete(fn); },
+      getStats() { return { mode: closed ? 'Disconnected' : 'LAN' }; },
+    };
+
+    return {
+      bridge,
+      rpcClient,
+      disconnect(error = Object.assign(new Error('peer link lost'), { code: 'TRANSPORT_CLOSED' })) {
+        if (closed) return;
+        closed = true;
+        bridge.closeAll();
+        for (const fn of [...closeListeners]) fn(error);
+      },
+    };
+  };
+}
+
+function createLoopbackHandler(allowedPorts) {
+  const handles = new Map();
+  return async (params, signal) => {
+    if (params.op === 'describe') return { ports: [...allowedPorts] };
+    if (params.op === 'http.open') {
+      if (!allowedPorts.includes(params.port)) {
+        throw Object.assign(new Error('port denied'), { code: 'LOOPBACK_PORT_DENIED' });
+      }
+      const response = await fetch(`http://127.0.0.1:${params.port}${params.path || '/'}`, {
+        method: params.method || 'GET',
+        signal,
+      });
+      const body = Buffer.from(await response.arrayBuffer());
+      handles.set(params.id, { body, offset: 0 });
+      return { status: response.status, headers: [...response.headers.entries()] };
+    }
+    if (params.op === 'http.read') {
+      const entry = handles.get(params.id);
+      if (!entry) return { data: '', done: true };
+      const chunk = entry.body.subarray(entry.offset);
+      entry.offset = entry.body.length;
+      return { data: chunk.toString('base64'), done: true };
+    }
+    if (params.op === 'close') {
+      handles.delete(params.id);
+      return { ok: true };
+    }
+    throw Object.assign(new Error(`Unsupported loopback op: ${params.op}`), { code: 'METHOD_NOT_FOUND' });
+  };
+}
+
+(async () => {
+  const profileDir = process.env.DSH_PROFILE_DIR;
+  assert.ok(profileDir, 'DSH_PROFILE_DIR must point to the installed profile directory');
+
+  const req = createRequire(join(profileDir, 'package.json'));
+  const remotePkg = req('ds-harness-remote/package.json');
+  const remote = await import(pathToFileURL(req.resolve('ds-harness-remote')).href);
+
+  const candidateDir = process.env.DSH_CANDIDATE_DIR || join(__dirname, '..');
+  const loadCandidate = name => import(pathToFileURL(join(candidateDir, name)).href);
+
+  const { apply, inject } = await loadCandidate('native-host.js');
+  const { assertInstallation, selfCheck } = await loadCandidate('federated-health.js');
+  const { createFederatedRuntime } = await loadCandidate('federated-runtime.js');
+  const { FederatedGateway } = await loadCandidate('federated-gateway.js');
+  const { UnifiedCatalog } = await loadCandidate('catalog.js');
+  const { createRemoteReader, loadLoopbackPreview, remoteClient, REMOTE_CLIENT_SERVICE } = await loadCandidate('remote-adapter.js');
+  const { checkSessionResources } = await loadCandidate('federated-resource-check.js');
+  const { StreamInput } = await loadCandidate('federated-input.js');
+
+  // 1. Service resolution against real ds-harness-remote exports & ClientModeRuntime
+  assert.equal(REMOTE_CLIENT_SERVICE, 'dsHarnessRemoteClient');
+  assert.ok(inject.includes(REMOTE_CLIENT_SERVICE), 'native-host inject must request dsHarnessRemoteClient');
+  assert.ok(!inject.includes('dshRemoteClient'), 'native-host inject must not request removed dshRemoteClient');
+
+  const tempIdentityDir = await mkdtemp(join(tmpdir(), 'dsh-remote-combo-'));
+  let httpServer;
+  try {
+    httpServer = createServer((reqHttp, resHttp) => {
+      const body = 'hello-remote-preview';
+      resHttp.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': String(Buffer.byteLength(body)) });
+      if (reqHttp.method === 'HEAD') resHttp.end();
+      else resHttp.end(body);
+    });
+    await new Promise(resolve => httpServer.listen(0, '127.0.0.1', resolve));
+    const allowedPort = httpServer.address().port;
+    const deniedPort = allowedPort === 65535 ? 65534 : allowedPort + 1;
+
+    const localTypertGateway = {
+      invoke: async () => ({}),
+      dispatchRpc: async endpoint => ({ ok: true, value: { localEndpoint: endpoint } }),
+      openWireStream: async () => ({ async *[Symbol.asyncIterator]() {} }),
+      wireStream: { failure: error => ({ code: error?.code || 'internal', message: error?.message || 'failed', details: {} }) },
+    };
+
+    const identityStore = new remote.IdentityStore({ directory: tempIdentityDir, role: 'client' });
+    const realClientRuntime = new remote.ClientModeRuntime(
+      remote.resolveConfig({ serverUrl: 'https://example.invalid', role: 'both' }),
+      identityStore,
+      new remote.ClientServerApi('https://example.invalid', new remote.ServerCredentialStore(tempIdentityDir), async () => {
+        throw new Error('network must not be called in offline combination test');
+      }),
+      localTypertGateway,
+      { debug() {}, info() {}, warn() {}, error() {} },
+    );
+    realClientRuntime.gatewaySwitch.install();
+
+    // Verify real ClientModeRuntime satisfies installationHealth and Cordis strict inject
+    const provided = new Map([
+      ['connection', { admit: r => r.admission, browserPeer: { principal: { kind: 'owner' }, signal: new AbortController().signal } }],
+      ['webServer', { register: () => () => {}, registerUpgrade: () => () => {} }],
+      ['workspaceRegistry', { list: () => [{ id: 'w-local', path: 'C:/local-ws', title: 'Local WS', sessionIds: ['s-local'] }], get: id => id === 'w-local' ? { id: 'w-local', path: 'C:/local-ws', title: 'Local WS', sessionIds: ['s-local'] } : undefined, archivedSessionIds: [], pinnedSessionIds: [] }],
+      ['sessionController', { list: async () => ({ items: [{ sessionId: 's-local', title: 'Local Session', updatedAt: 10 }] }) }],
+      ['remoteAccess', {}],
+      ['dsHarnessRemoteClient', realClientRuntime],
+      ['tools', { register: () => () => {} }],
+      ['typert', { local: { get: ep => ({ parameters: ep.startsWith('workspaceFiles/') ? [{ wire: 'workspaceFileScopeId', source: 'lookup', lookup: 'workspaceFileScope' }] : ep.startsWith('terminal/') ? [{ wire: ep === 'terminal/watch' ? 'sessionId' : 'agentId', source: 'lookup', lookup: 'agent' }] : ep.startsWith('workspace/') ? [] : [{ wire: 'sessionId', source: 'lookup', lookup: 'session' }], result: {}, ...(ep === 'terminal/attach' ? { uplink: {} } : {}) }) }, remotes: { get() {} } }],
+      ['fileUploads', {}],
+      ['commands', { register: () => () => {} }],
+      ['subagents', { listDescendants: async () => [], interrupt() {} }],
+      ['profileContext', { dir: profileDir }],
+    ]);
+
+    // Every service in native-host.js inject must be present (no pending fiber!)
+    for (const serviceName of inject) {
+      assert.ok(provided.has(serviceName), `Missing injected service: ${serviceName}`);
+    }
+
+    const disposers = [];
+    const strictCtx = new Proxy({
+      get: name => provided.get(name),
+      effect: fn => { const d = fn(); if (typeof d === 'function') disposers.push(d); else if (d?.[Symbol.iterator]) for (const item of d) if (typeof item === 'function') disposers.push(item); return () => {}; },
+      waterfall: async (_event, _ctx, next) => next(),
+    }, {
+      get(target, prop, receiver) {
+        if (prop in target) return Reflect.get(target, prop, receiver);
+        if (inject.includes(prop)) return provided.get(prop);
+        throw new Error(`Cordis strict guard: cannot get property "${String(prop)}" without inject`);
+      },
+    });
+
+    assert.equal(remoteClient(strictCtx), realClientRuntime);
+    const health = await assertInstallation(strictCtx);
+    assert.notEqual(health.state, 'fail');
+    assert.deepEqual(health.checks.find(c => c.id === 'remoteVersion'), { id: 'remoteVersion', state: 'pass', actual: remotePkg.version });
+    assert.deepEqual(health.checks.find(c => c.id === 'carrier'), { id: 'carrier', state: 'pass' });
+
+    await apply(strictCtx);
+    for (const d of disposers.reverse()) await d();
+    console.log(`PASS [1/5] Service resolution & Cordis inject activation (ds-harness-remote@${remotePkg.version}, dsHarnessRemoteClient)`);
+
+    // Build real RemoteTypertGateway <-> HarnessRemoteBridge pair for scenarios 2-5
+    const terminalUuid = '01937c8b-7f4e-7b2a-9c3d-1234567890ab';
+    const foreignTerminalUuid = '01937c8b-7f4e-7b2a-9c3d-ffffffffffff';
+    const remoteSessionUuid = '550e8400-e29b-41d4-a716-446655440000';
+    const terminalInputs = [];
+    let currentPair;
+    let activeGeneration = 0;
+    let holdNextWrite;
+    let heldWriteEntered;
+    let refuseNextWrite = false;
+    const remoteFileBytes = Buffer.from('remote-binary-content-0123456789');
+    const hostGateway = {
+      supportsCarrier: true,
+      failure: error => ({ code: error?.code || 'internal', message: error?.message || 'failed', details: {} }),
+      async dispatch(endpoint, payload) {
+        if (endpoint === 'session/list') {
+          return { ok: true, value: { items: [{ sessionId: remoteSessionUuid, projections: { values: { title: 'Remote Session' } }, updatedAt: 20, running: false }] } };
+        }
+        if (endpoint === 'workspaceFiles/list') {
+          return { ok: true, value: { path: payload.args.path || '.', entries: [{ name: 'README.md', type: 'file', size: remoteFileBytes.length }], truncated: false } };
+        }
+        if (endpoint === 'workspaceFiles/stat') {
+          return { ok: true, value: { absolutePath: '/remote/README.md', version: '1:32', bytes: remoteFileBytes.length } };
+        }
+        if (endpoint === 'workspaceFiles/readBytes') {
+          const offset = payload.args.options?.range?.offset ?? 0;
+          const length = payload.args.options?.range?.length ?? remoteFileBytes.length;
+          const slice = remoteFileBytes.subarray(offset, offset + length);
+          return {
+            ok: true,
+            value: {
+              absolutePath: '/remote/README.md',
+              version: '1:32',
+              bytes: remoteFileBytes.length,
+              offset,
+              data: slice,
+              eof: offset + slice.length >= remoteFileBytes.length,
+            },
+          };
+        }
+        if (endpoint === 'terminal/environment') {
+          return { ok: true, value: { cwd: '/remote', maxInputBytes: 65536, maxCols: 1000, maxRows: 1000 } };
+        }
+        if (endpoint === 'terminal/create') {
+          return { ok: true, value: { id: payload.args.request.id, title: 'pwsh', state: 'running' } };
+        }
+        if (endpoint === 'terminal/list') {
+          return { ok: true, value: [{ id: terminalUuid, title: 'pwsh', state: 'running' }, { id: foreignTerminalUuid, title: 'other', state: 'running' }] };
+        }
+        return { ok: true, value: { ok: true } };
+      },
+      async open(endpoint, payload, signal, uplink) {
+        if (endpoint === 'workspace/follow') {
+          return {
+            async *[Symbol.asyncIterator]() {
+              yield {
+                type: 'baseline',
+                value: {
+                  items: [{ workspaceId: 'w-remote', path: '/remote', title: 'Remote WS', sessionIds: [remoteSessionUuid], updatedAt: 20 }],
+                  archivedSessionIds: [],
+                  pinnedSessionIds: [],
+                },
+              };
+              await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+            },
+          };
+        }
+        if (endpoint === 'terminal/watch') {
+          return {
+            async *[Symbol.asyncIterator]() {
+              yield [{ id: terminalUuid, title: 'pwsh', state: 'running' }, { id: foreignTerminalUuid, title: 'other', state: 'running' }];
+              await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+            },
+          };
+        }
+        if (endpoint === 'terminal/attach') {
+          return {
+            async *[Symbol.asyncIterator]() {
+              yield { type: 'snapshot', sequence: 0, screen: 'remote$ ', writable: true, info: { id: payload.args.id, state: 'running' } };
+              for await (const item of uplink) {
+                signal.throwIfAborted();
+                if (refuseNextWrite) {
+                  refuseNextWrite = false;
+                  yield { type: 'ack', sequence: item.sequence, refusal: 'read-only' };
+                  continue;
+                }
+                terminalInputs.push(item);
+                if (holdNextWrite) {
+                  const entered = heldWriteEntered;
+                  holdNextWrite = false;
+                  entered?.();
+                  await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+                  return;
+                }
+                yield { type: 'ack', sequence: item.sequence };
+              }
+            },
+          };
+        }
+        throw Object.assign(new Error(`Unsupported stream: ${endpoint}`), { code: 'METHOD_NOT_ALLOWED' });
+      },
+    };
+
+    const terminalOwners = new Map([[`${remoteSessionUuid}/${foreignTerminalUuid}`, 'other-client']]);
+    const loopback = createLoopbackHandler([allowedPort]);
+    const makePair = createPair(hostGateway, { loopback, terminalOwners });
+
+    // Attach our in-memory transport directly onto the real ClientModeRuntime instance
+    // (using its real remoteTypertGateway and real gatewaySwitch without network I/O)
+    realClientRuntime.devices = async () => [{ deviceId: 'host-remote', name: 'Office-PC', online: true, clientVersion: remotePkg.version, harnessVersion: '0.2.2-rc.5' }];
+    realClientRuntime.withToolRemote = async (hostId, signal, query) => {
+      assert.equal(hostId, 'host-remote');
+      activeGeneration++;
+      currentPair = await makePair(remote);
+      const fakeRemote = {
+        target: { deviceId: hostId, name: 'Office-PC' },
+        client: currentPair.rpcClient,
+        features: { remoteGateway: true, terminal: true, sessionFormat: 3 },
+        harnessVersion: '0.2.2-rc.5',
+      };
+      try {
+        return await query(fakeRemote, signal);
+      } finally {
+        currentPair.bridge.closeAll();
+      }
+    };
+
+    const federation = createFederatedRuntime(strictCtx);
+    const peer = { principal: { kind: 'owner' }, signal: new AbortController().signal };
+    try {
+      // 2. Workspaces & sessions via UnifiedCatalog + FederatedGateway
+      const readRemote = createRemoteReader(federation.channels);
+      const catalog = new UnifiedCatalog(strictCtx, { readRemote });
+      const snapshot = await catalog.run('snapshot');
+      assert.equal(snapshot.computers.length, 2);
+      assert.equal(snapshot.computers[1].hostId, 'host-remote');
+      assert.equal(snapshot.computers[1].workspaces[0].workspaceId, 'w-remote');
+      assert.equal(snapshot.computers[1].sessions[0].title, 'Remote Session');
+      assert.equal(realClientRuntime.gatewaySwitch.status().mode, 'local');
+
+      const checked = await selfCheck(strictCtx, federation, { hostId: 'host-remote' }, peer.signal);
+      assert.equal(checked.hosts[0].checks.find(c => c.id === 'connection').state, 'pass');
+      assert.equal(checked.hosts[0].checks.find(c => c.id === 'carrier').state, 'pass');
+      assert.equal(checked.hosts[0].checks.find(c => c.id === 'terminal').state, 'pass');
+      console.log('PASS [2/5] Workspaces, sessions, snapshot, and live selfCheck without global target switch');
+
+      // 3. Resources: workspaceFiles/readBytes + checkSessionResources (dir, file, allowed & denied loopback preview)
+      const gateway = new FederatedGateway({ ...federation, baseHost: 'local' });
+      const encodedSession = gateway.identities.encode('host-remote', 'session', remoteSessionUuid);
+      const readRes = await gateway.call('workspaceFiles/readBytes', { args: { workspaceFileScopeId: encodedSession, path: 'README.md' } }, peer.signal, peer);
+      assert.equal(readRes.ok, true);
+      assert.deepEqual(Buffer.from(readRes.value.data), remoteFileBytes);
+
+      const createPreview = loadLoopbackPreview();
+      const resourceOk = await checkSessionResources({ ...federation, createPreview }, {
+        hostId: 'host-remote',
+        sessionId: remoteSessionUuid,
+        path: '.',
+        url: `http://127.0.0.1:${allowedPort}/index.txt`,
+      }, peer.signal, peer);
+      assert.equal(resourceOk.file.ok, true);
+      assert.equal(resourceOk.file.kind, 'directory');
+      assert.equal(resourceOk.page.ok, true);
+      assert.equal(resourceOk.page.allowed, true);
+      assert.equal(resourceOk.page.preview.ok, true);
+      assert.equal(resourceOk.page.preview.complete, true);
+      assert.equal(resourceOk.page.preview.bytes, Buffer.byteLength('hello-remote-preview'));
+
+      const resourceDenied = await checkSessionResources({ ...federation, createPreview }, {
+        hostId: 'host-remote',
+        sessionId: remoteSessionUuid,
+        url: `http://127.0.0.1:${deniedPort}/`,
+      }, peer.signal, peer);
+      assert.equal(resourceDenied.page.allowed, false);
+      assert.equal(resourceDenied.page.code, 'LOOPBACK_PORT_DENIED');
+      console.log('PASS [3/5] Resources: workspaceFiles/readBytes, directory stat, isolated loopback preview & denied port');
+
+      // 4. Terminal attachment (UUID ids, sequence 1, typed/paste, Host refusal, watch, Host TerminalPolicy)
+      const envRes = await gateway.call('terminal/environment', { args: { agentId: encodedSession } }, peer.signal, peer);
+      assert.equal(envRes.ok, true);
+      assert.equal(envRes.value.maxBufferedBytes, 256 * 1024);
+
+      const createdTerm = await gateway.call('terminal/create', { args: { agentId: encodedSession, request: { id: terminalUuid } } }, peer.signal, peer);
+      assert.equal(createdTerm.ok, true);
+
+      const watchStop = new AbortController();
+      const watchIter = gateway.open('terminal/watch', { args: { sessionId: encodedSession } }, watchStop.signal, peer)[Symbol.asyncIterator]();
+      const roster = (await watchIter.next()).value;
+      assert.deepEqual(roster.map(item => item.id), [terminalUuid], 'Host TerminalPolicy must filter out terminals owned by other devices');
+      watchStop.abort();
+      await watchIter.return();
+
+      // Attempting to attach to a terminal owned by another device must be denied by Host TerminalPolicy
+      const deniedAttach = gateway.open('terminal/attach', { args: { agentId: encodedSession, id: foreignTerminalUuid } }, peer.signal, peer, new StreamInput())[Symbol.asyncIterator]();
+      await assert.rejects(deniedAttach.next(), { code: 'PERMISSION_DENIED' });
+
+      // Host-side refusal on terminal/attach must propagate PERMISSION_DENIED via TerminalCarrierCompat -> openRemoteTerminal
+      const refusedStop = new AbortController();
+      const refusedUplink = new StreamInput();
+      const refusedIter = gateway.open('terminal/attach', { args: { agentId: encodedSession, id: terminalUuid } }, refusedStop.signal, peer, refusedUplink)[Symbol.asyncIterator]();
+      assert.equal((await refusedIter.next()).value.writable, true);
+      refuseNextWrite = true;
+      refusedUplink.push({ type: 'write', sequence: 1, data: 'refused-on-host', typed: false });
+      await assert.rejects(refusedIter.next(), { code: 'PERMISSION_DENIED' });
+      refusedStop.abort();
+      refusedUplink.close();
+      await refusedIter.return();
+
+      const attachStop = new AbortController();
+      const uplink = new StreamInput();
+      const attachIter = gateway.open('terminal/attach', { args: { agentId: encodedSession, id: terminalUuid } }, attachStop.signal, peer, uplink)[Symbol.asyncIterator]();
+      const snap = (await attachIter.next()).value;
+      assert.equal(snap.type, 'snapshot');
+      assert.equal(snap.writable, true);
+      uplink.push({ type: 'write', sequence: 1, data: 'echo ok\n', typed: true });
+      assert.deepEqual((await attachIter.next()).value, { type: 'ack', sequence: 1 });
+      uplink.push({ type: 'resize', sequence: 2, cols: 110, rows: 32 });
+      assert.deepEqual((await attachIter.next()).value, { type: 'ack', sequence: 2 });
+      assert.deepEqual(terminalInputs, [
+        { type: 'write', sequence: 1, data: 'echo ok\n' },
+        { type: 'resize', sequence: 2, cols: 110, rows: 32 },
+      ]);
+      assert.equal(realClientRuntime.gatewaySwitch.status().mode, 'local');
+
+      // 5. Disconnect during unacknowledged paste: immediate failure, zero false ack, queued chunk discarded (no replay), fresh carrier recovery
+      const genBeforeDrop = activeGeneration;
+      const enteredPaste = new Promise(resolve => { heldWriteEntered = resolve; });
+      holdNextWrite = true;
+      uplink.push({ type: 'write', sequence: 3, data: 'unacked-paste-1', typed: false });
+      uplink.push({ type: 'write', sequence: 4, data: 'queued-paste-2', typed: false });
+      await enteredPaste;
+      const pendingNext = attachIter.next();
+      currentPair.disconnect();
+      await assert.rejects(pendingNext, error => error?.code === 'TRANSPORT_CLOSED' || /中断|断开|closed/i.test(error?.message || ''));
+      attachStop.abort();
+      uplink.close();
+      await attachIter.return();
+      assert.deepEqual(terminalInputs, [
+        { type: 'write', sequence: 1, data: 'echo ok\n' },
+        { type: 'resize', sequence: 2, cols: 110, rows: 32 },
+        { type: 'write', sequence: 3, data: 'unacked-paste-1' },
+      ], 'Queued follow-up paste chunk must never be replayed after disconnect');
+
+      // Subsequent operation acquires a fresh carrier cleanly
+      const afterDrop = await gateway.call('terminal/environment', { args: { agentId: encodedSession } }, peer.signal, peer);
+      assert.equal(afterDrop.ok, true);
+      assert.ok(activeGeneration > genBeforeDrop, 'Disconnected carrier must be evicted and re-acquired');
+      console.log('PASS [4/5] Terminal attach (UUID ids, seq=1, typed/paste, Host refusal, native watch & TerminalPolicy)');
+      console.log('PASS [5/5] Disconnect during unacknowledged paste, zero false ack/replay, and fresh carrier recovery');
+    } finally {
+      await federation.dispose();
+      realClientRuntime.gatewaySwitch.restore();
+    }
+  } finally {
+    if (httpServer) await new Promise(resolve => httpServer.close(resolve));
+    await rm(tempIdentityDir, { recursive: true, force: true });
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });

@@ -1,6 +1,12 @@
 import { WebSocketServer } from 'ws';
 import { LoopbackPreview } from './federated-preview-transport.js';
 
+export const REMOTE_CLIENT_SERVICE = 'dsHarnessRemoteClient';
+
+export function remoteClient(ctx) {
+  return ctx?.get?.(REMOTE_CLIENT_SERVICE) ?? ctx?.[REMOTE_CLIENT_SERVICE];
+}
+
 // profileContext is supplied by DSH's launcher before plugins mount. A copied
 // legacy config must never override the profile running on this computer.
 export function remoteProfileDirectory(ctx, config = {}) {

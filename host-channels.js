@@ -1,4 +1,4 @@
-import { openHostStream } from './federated-terminal.js';
+import { openHostStream, normalizeTerminalResult } from './federated-terminal.js';
 import { connectionIssue } from './federated-connection.js';
 
 // One held Remote callback owns one encrypted carrier. Keeping it pending
@@ -127,7 +127,7 @@ export class HostChannels {
           const result = await operation(entry.remote, current);
           active(operationSignal); return result;
         },
-        call: async (endpoint, payload, operationSignal) => entry.gateway.dispatch(endpoint, payload, active(operationSignal)),
+        call: async (endpoint, payload, operationSignal) => normalizeTerminalResult(endpoint, await entry.gateway.dispatch(endpoint, payload, active(operationSignal))),
         open: (endpoint, payload, operationSignal, uplink) => ({
           async *[Symbol.asyncIterator]() {
             const stop = new AbortController();

@@ -1,15 +1,15 @@
 import { HostChannels } from './host-channels.js';
 import { currentTarget } from './catalog.js';
-import { remoteProfileDirectory } from './remote-adapter.js';
-import { loadTerminalAdapter } from './federated-terminal.js';
+import { remoteClient } from './remote-adapter.js';
 
 // Remote owns the original local dispatcher. Calling that dispatcher
 // preserves the actual admitted Peer and bypasses only its global Host switch.
 export function createFederatedRuntime(ctx) {
-  const runtime = ctx.dshRemoteClient;
-  if (!runtime.gatewaySwitch?.local || !runtime.withToolRemote) throw new Error('Verified Remote carrier unavailable');
-  let terminalAdapter;
-  const channels = new HostChannels(runtime, { terminalAdapter: () => terminalAdapter ??= loadTerminalAdapter(remoteProfileDirectory(ctx)) });
+  const runtime = remoteClient(ctx);
+  if (!runtime?.gatewaySwitch?.local || typeof runtime.withToolRemote !== 'function') throw new Error('Verified Remote carrier unavailable');
+  const channels = new HostChannels(runtime, {
+    ...(typeof runtime.openRemoteTerminal === 'function' ? { terminalAdapter: () => runtime.openRemoteTerminal.bind(runtime) } : {}),
+  });
   const restoreTools = channels.shareTools();
   const hosts = async signal => {
     const rows = await runtime.devices(signal);

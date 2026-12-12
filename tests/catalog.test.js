@@ -16,7 +16,7 @@ function fixture() {
     openCursorWorkspace: async (...args) => calls.push(['acp', ...args]),
     runSessionTool: async (_op, args) => ({ sessions: [{ sessionId: 'same', title: 'Remote title' }], nextOffset: null }),
   };
-  const ctx = { get: () => client, workspaceRegistry: { list: () => [workspace], get: id => id === 'w' ? workspace : undefined, archivedSessionIds: ['archived'] }, sessionController: { list: async () => ({ items: local }) } };
+  const ctx = { get: name => name === 'dsHarnessRemoteClient' ? client : undefined, workspaceRegistry: { list: () => [workspace], get: id => id === 'w' ? workspace : undefined, archivedSessionIds: ['archived'] }, sessionController: { list: async () => ({ items: local }) } };
   const readRemote = async () => ({ workspaces: [{ workspaceId: 'rw', sessionIds: ['same', 'archived', 'child'] }], archivedSessionIds: ['archived'], sessions: [{ sessionId: 'same', projections: { values: { title: 'Remote projected title' } }, updatedAt: 2, running: true }, { sessionId: 'archived', title: 'Hidden' }, { sessionId: 'child', parentSessionId: 'same' }] });
   return { service: new UnifiedCatalog(ctx, { readRemote }), calls, client, setStatus: value => { status = value; } };
 }

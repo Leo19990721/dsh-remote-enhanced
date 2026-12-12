@@ -1,3 +1,5 @@
+import { remoteClient } from './remote-adapter.js';
+
 // Read-only catalog identifier for this machine; never pass "local" to remote_* tools
 // (use local_* cross-session tools for sibling sessions on this machine, or send_message for this session's subagent tree).
 const LOCAL = 'local';
@@ -44,7 +46,7 @@ export class UnifiedCatalog {
     return operation;
   }
   client() {
-    const client = this.ctx.get?.('dshRemoteClient') || this.ctx.dshRemoteClient;
+    const client = remoteClient(this.ctx);
     if (!client) fail('REMOTE_UNAVAILABLE');
     return client;
   }

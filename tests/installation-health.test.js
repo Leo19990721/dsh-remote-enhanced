@@ -19,7 +19,7 @@ async function context(t, { remoteVersion = '0.6.5', dshVersion, peerRemoteVersi
     profile.installAnchor = join(installation, 'package.json');
   }
   const runtime = { status: () => ({ mode: 'local' }), devices: async () => [{ deviceId: 'pc', name: 'Remote-PC', online: true, clientVersion: peerRemoteVersion, harnessVersion: peerDshVersion }], gatewaySwitch: { local() {} }, withToolRemote() {}, remoteTypertGateway() {} };
-  return { dshRemoteClient: runtime, get: name => name === 'profileContext' ? profile : undefined };
+  return { dsHarnessRemoteClient: runtime, get: name => name === 'profileContext' ? profile : name === 'dsHarnessRemoteClient' ? runtime : undefined };
 }
 test('installation checks report compatibility without loading the Remote runtime', async t => {
   const ctx = await context(t), result = await installationHealth(ctx);
@@ -36,10 +36,10 @@ test('missing carrier interfaces fail before command registration or transport c
     ctx.commands = { register() { touched++; } }; ctx.subagents = {};
     ctx.get = new Proxy(ctx.get, { apply(target, self, args) { return args[0] === 'commands' ? ctx.commands : args[0] === 'subagents' ? ctx.subagents : target(...args); } });
     ctx.effect = () => { touched++; };
-    delete ctx.dshRemoteClient[missing];
-    const original = ctx.dshRemoteClient.withToolRemote;
+    delete ctx.dsHarnessRemoteClient[missing];
+    const original = ctx.dsHarnessRemoteClient.withToolRemote;
     await assert.rejects(apply(ctx), { code: 'session-hosts/incompatible', message: /原生 Harness 连接接口/ });
-    assert.equal(touched, 0); assert.equal(ctx.dshRemoteClient.withToolRemote, original);
+    assert.equal(touched, 0); assert.equal(ctx.dsHarnessRemoteClient.withToolRemote, original);
   }
 });
 test('mixed Remote versions only affect metadata, not activation or the live Host probe', async t => {
@@ -93,7 +93,7 @@ test('local and remote DSH version metadata is reported without a version gate',
 });
 test('missing or invalid DSH metadata remains unknown and an older Host can be probed', async t => {
   const ctx = await context(t);
-  ctx.dshRemoteClient.devices = async () => [
+  ctx.dsHarnessRemoteClient.devices = async () => [
     { deviceId: 'unknown', online: true, clientVersion: '0.6.5' },
     { deviceId: 'older', online: true, clientVersion: '0.6.5', harnessVersion: '0.2.2-rc.2' },
     { deviceId: 'invalid', online: true, clientVersion: '0.6.5', harnessVersion: 'not-semver' },
@@ -155,10 +155,13 @@ test('caller cancellation releases the self-check lease and never reports a late
 });
 test('offline and failed discovery remain explicit and never acquire unlisted Hosts', async t => {
   const ctx = await context(t); let acquired = 0; const channels = { retain() { acquired++; throw new Error('SECRET'); } };
-  ctx.dshRemoteClient.devices = async () => [{ deviceId: 'pc', name: 'Remote-PC', online: false }];
+  ctx.dsHarnessRemoteClient.devices = async () => [{ deviceId: 'pc', name: 'Remote-PC', online: false }];
   const offline = await selfCheck(ctx, { channels }, { hostId: 'pc' }, new AbortController().signal);
   assert.equal(offline.hosts[0].checks.find(row => row.id === 'connection').state, 'fail'); assert.equal(acquired, 0);
-  ctx.dshRemoteClient.devices = async () => { throw Object.assign(new Error('SECRET'), { code: 'RATE_LIMITED' }); };
+  ctx.dsHarnessRemoteClient.devices = async () => { throw Object.assign(new Error('SECRET'), { code: 'RATE_LIMITED' }); };
   const failed = await selfCheck(ctx, { channels }, {}, new AbortController().signal);
   assert.equal(failed.discovery.reason, 'rateLimited'); assert.doesNotMatch(JSON.stringify(failed), /SECRET/);
+  const missingRuntime = await selfCheck({ get: () => undefined }, { channels }, {}, new AbortController().signal);
+  assert.equal(missingRuntime.state, 'fail');
+  assert.equal(missingRuntime.discovery.state, 'fail');
 });

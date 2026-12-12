@@ -2,7 +2,7 @@
 
 在 DSH 原生工作区列表中并列显示本机和已授权远端电脑的文件夹。打开会话后，请求始终交给会话所属的 Host（运行该会话的电脑），保留各自的草稿和运行状态。切换会话沿用原生界面，不切换 Remote 全局目标、不整页刷新。
 
-当前版本为 **0.1.16**，包名为 `@local/dsh-remote-enhanced`，`private: true`。增强包不声明 `engines.dsh`，对 `ds-harness-remote` 的 peer 要求为 `*`。自检只报告 DSH 和 Remote 的版本号，不按版本拦截；实际仍需启用原版 Remote，并具备所用功能要求的原生连接接口。原版 Remote 自身的兼容声明不变。升级 DSH 或 Remote 后，请先在自己的设备组合上验证。开发和测试使用 **Node.js 24 及以上、pnpm 11.28.5**。
+当前版本为 **0.1.17**，包名为 `@local/dsh-remote-enhanced`，`private: true`。增强包不声明 `engines.dsh`，对 `ds-harness-remote` 的 peer 要求为 `*`。自检只报告 DSH 和 Remote 的版本号，不按版本拦截；实际仍需启用原版 Remote，并具备所用功能要求的原生连接接口（`dsHarnessRemoteClient` 提供的原生 carrier 接口，不读取原版私有 `dist/` 内部文件）。原版 Remote 自身的兼容声明不变。升级 DSH 或 Remote 后，请先在自己的设备组合上验证。开发和测试使用 **Node.js 24 及以上、pnpm 11.28.5**。
 
 ## 安装
 
@@ -56,7 +56,7 @@ filePreviewTargets:
 
 - 当前适配原生 Harness 工作区和会话。Codex、Cursor、ACP 等其他后端不在此候选版支持范围内。
 - 增强界面只在打开该电脑的本机 DSH 地址时启用，包括桌面应用和本机 loopback Web。通过公网地址直接打开的 Web 不启用多 Host 聚合。
-- 远端终端沿用 Remote 的终端开关和设备所有权规则，只能操作该设备创建并拥有的终端。终端列表约每 1.5 秒更新一次。
+- 远端终端沿用 Remote 的终端开关和设备所有权规则，只能操作该设备创建并拥有的终端。终端挂接完全基于原版公开 carrier 接口（`terminal/follow`、`terminal/write`、`terminal/resize`），优先使用原生 `terminal/watch` 实时推送，旧版 Host 不支持时自动回退为约每 1.5 秒轮询一次 `terminal/list`。
 - 停止远端子 agent 会向其所属 root 提交正式命令，并由 DSH 再次检查当前父子关系；root 会留下命令日志。返回成功表示已提交中断请求，实际运行状态随后更新。
 - **计划任务（schedule）不跨 Host。** 在哪台电脑创建和管理，就由哪台电脑的 DSH 调度；需要远端执行时，在目标 Host 上单独设置。
 - 单次完整远端文件读取上限为 **100 MiB**，图片预览上限为 **32 MiB**。超过限制时会提示错误，不返回截断文件。
@@ -87,7 +87,7 @@ node --test tests/*.test.js
 
 Remote 是运行时前置 peer，开发安装命令关闭自动安装 peer。普通 Node 单测使用合成 Remote manifest，不加载真实 Remote，不依赖 `DSH_PROFILE_DIR`。`semver` 和 `ws` 是本包直接声明的运行时依赖。首次生成锁文件后，后续安装加 `--frozen-lockfile`。
 
-修改 Client 源码时，由该文件的负责人执行 `pnpm build` 生成浏览器入口。打包脚本不会运行构建或覆盖生成文件；打包前须完成对应版本的 Client 构建。安装版集成测试需单独指定目标 DSH 安装目录（`DSH_INSTALL_DIR`）；终端适配集成测试通过 `DSH_REMOTE_FIXTURE_DIR` 指向单独准备的 Remote 安装 fixture。普通单元测试不访问已安装 profile。
+修改 Client 源码时，由该文件的负责人执行 `pnpm build` 生成浏览器入口。打包脚本不会运行构建或覆盖生成文件；打包前须完成对应版本的 Client 构建。安装版集成测试需单独指定目标 DSH 安装目录（`DSH_INSTALL_DIR`）；终端适配集成测试通过 `DSH_REMOTE_FIXTURE_DIR` 指向已安装 `ds-harness-remote` 的隔离目录，组合验收测试（`tests/installed-remote-combination.integration.cjs`）通过 `DSH_PROFILE_DIR` 只读验证实装 `ds-harness-remote` 的服务解析、工作区、资源、终端挂接与断线恢复。普通单元测试不访问已安装 profile。
 
 Windows 使用 [打包脚本](./scripts/pack.ps1)：
 

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import semver from 'semver';
 import { connectionIssue } from './federated-connection.js';
+import { remoteClient } from './remote-adapter.js';
 
 const manifest = JSON.parse(readFileSync(fileURLToPath(new URL('./package.json', import.meta.url)), 'utf8'));
 const row = (id, state, facts = {}) => ({ id, state, ...facts });
@@ -34,7 +35,7 @@ export async function installationHealth(ctx) {
     } catch { /* Do not load Remote code to read its manifest. */ }
   }
   checks.push(versionMetadata('remoteVersion', remoteVersion));
-  const runtime = ctx.dshRemoteClient;
+  const runtime = remoteClient(ctx);
   checks.push(row('carrier', ['withToolRemote', 'remoteTypertGateway'].every(key => typeof runtime?.[key] === 'function') && typeof runtime?.gatewaySwitch?.local === 'function' ? 'pass' : 'fail'));
   return { version: manifest.version, state: stateOf(checks), checks };
 }
@@ -61,8 +62,10 @@ export async function selfCheck(ctx, federation, args, signal) {
   if (hostId !== undefined && (typeof hostId !== 'string' || !hostId || hostId.length > 256)) throw new Error('HOST_REQUIRED');
   const sessionId = childScope(args.sessionId, hostId);
   if (sessionId && (!hostId || hostId === 'local')) throw new Error('REMOTE_HOST_REQUIRED');
+  const runtime = remoteClient(ctx);
+  if (typeof runtime?.devices !== 'function') return { local, state: 'fail', discovery: { state: 'fail', ...connectionIssue({ code: 'REMOTE_DISCOVERY_FAILED' }) }, hosts: [] };
   let devices;
-  try { devices = await ctx.dshRemoteClient.devices(AbortSignal.any([signal, AbortSignal.timeout(8000)])); }
+  try { devices = await runtime.devices(AbortSignal.any([signal, AbortSignal.timeout(8000)])); }
   catch (error) { signal.throwIfAborted(); return { local, state: 'fail', discovery: { state: 'fail', ...connectionIssue(error) }, hosts: [] }; }
   signal.throwIfAborted();
   const hosts = [];

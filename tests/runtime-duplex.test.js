@@ -7,7 +7,8 @@ test('local native uplink survives runtime and federated owner routing unchanged
   const peer = { principal: { kind: 'owner' }, signal: new AbortController().signal }, uplink = { async *[Symbol.asyncIterator]() { yield { type: 'write', data: 'local', sequence: 1, typed: true }; } };
   let observed;
   const descriptor = { uplink: {}, parameters: [{ wire: 'agentId', source: 'lookup', lookup: 'agent' }] };
-  const runtime = createFederatedRuntime({ dshRemoteClient: { withToolRemote: async () => {}, gatewaySwitch: { local(owner) { assert.equal(owner, peer); return { open(endpoint, payload, signal, input) { observed = { endpoint, payload, signal, input }; return input; } }; } } }, get: () => undefined, typert: { local: { get: () => descriptor }, remotes: { get() {} } } });
+  const client = { withToolRemote: async () => {}, gatewaySwitch: { local(owner) { assert.equal(owner, peer); return { open(endpoint, payload, signal, input) { observed = { endpoint, payload, signal, input }; return input; } }; } } };
+  const runtime = createFederatedRuntime({ dsHarnessRemoteClient: client, get: name => name === 'dsHarnessRemoteClient' ? client : undefined, typert: { local: { get: () => descriptor }, remotes: { get() {} } } });
   const gateway = new FederatedGateway({ ...runtime, baseHost: 'local' });
   try {
     const values = await Array.fromAsync(gateway.open('terminal/attach', { args: { agentId: 'session-local', id: 't' } }, peer.signal, peer, uplink));

@@ -1,5 +1,5 @@
 import { UnifiedCatalog, CatalogError } from './catalog.js';
-import { createRemoteReader, loadWebSocketServer, loadLoopbackPreview } from './remote-adapter.js';
+import { createRemoteReader, loadWebSocketServer, loadLoopbackPreview, REMOTE_CLIENT_SERVICE } from './remote-adapter.js';
 import { registerOwnerRoute } from './owner-route.js';
 import { createFederatedRuntime } from './federated-runtime.js';
 import { registerFederatedRoute } from './federated-route.js';
@@ -7,7 +7,7 @@ import { checkSessionResources } from './federated-resource-check.js';
 import { registerChildControl } from './federated-child-control.js';
 import { assertInstallation, selfCheck } from './federated-health.js';
 import { resolveRemoteQuotaPort } from './federated-quota.js';
-export const inject = ['connection', 'webServer', 'workspaceRegistry', 'sessionController', 'remoteAccess', 'dshRemoteClient', 'tools', 'typert', 'fileUploads', 'commands', 'subagents'];
+export const inject = ['connection', 'webServer', 'workspaceRegistry', 'sessionController', 'remoteAccess', REMOTE_CLIENT_SERVICE, 'tools', 'typert', 'fileUploads', 'commands', 'subagents'];
 export const RPC_CHANNEL = '/dsh-remote-workspaces';
 export async function apply(ctx, config = {}) {
   const remoteQuotaPort = resolveRemoteQuotaPort(config.remoteQuotaPort);

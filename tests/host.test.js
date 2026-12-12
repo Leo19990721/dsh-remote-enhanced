@@ -1,26 +1,29 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { apply } from '../native-host.js';
+import { apply, inject } from '../native-host.js';
 import * as adapter from '../remote-adapter.js';
 import { readFile } from 'node:fs/promises';
 import { createRemoteReader } from '../remote-adapter.js';
 import { WebSocketServer } from 'ws';
 import { remoteProfile } from './helpers/remote-profile.js';
 
-test('Remote 0.6.7 mounts the Session attach endpoint and keeps workspace RPC owner-only', async t => {
-  const profileDirectory = await remoteProfile(t, { version: '0.6.7' });
+test('Remote 0.6.10 mounts the Session attach endpoint via dsHarnessRemoteClient and keeps workspace RPC owner-only', async t => {
+  assert.ok(inject.includes(adapter.REMOTE_CLIENT_SERVICE));
+  assert.equal(adapter.REMOTE_CLIENT_SERVICE, 'dsHarnessRemoteClient');
+  const profileDirectory = await remoteProfile(t, { version: '0.6.10' });
   let tool; const routes = new Map();
   const disposers = [];
   t.after(async () => { for (const disposer of disposers.reverse()) await disposer(); });
+  const runtime = { status: () => ({ mode: 'local' }), gatewaySwitch: { local() {} }, withToolRemote() {}, remoteTypertGateway() {} };
   const ctx = {
     root: { baseDir: profileDirectory },
     effect: factory => { const disposer = factory(); if (typeof disposer === 'function') disposers.push(disposer); else if (disposer?.[Symbol.iterator]) for (const item of disposer) if (typeof item === 'function') disposers.push(item); return () => {}; },
     connection: { admit: request => request.admission },
     webServer: { register: value => { routes.set(value.path, value); return () => {}; }, registerUpgrade: () => () => {} },
     tools: { register: value => { tool = value; return () => {}; } },
-    dshRemoteClient: { status: () => ({ mode: 'local' }), gatewaySwitch: { local() {} }, withToolRemote() {}, remoteTypertGateway() {} },
+    dsHarnessRemoteClient: runtime,
     typert: { remotes: { get() {} }, local: { get() {} } },
-    get: name => name === 'profileContext' ? { dir: profileDirectory } : name === 'dshRemoteClient' ? ctx.dshRemoteClient : undefined,
+    get: name => name === 'profileContext' ? { dir: profileDirectory } : name === 'dsHarnessRemoteClient' ? runtime : undefined,
   };
   await apply(ctx);
   const signal = new AbortController().signal;
@@ -66,11 +69,24 @@ test('Remote 0.6.7 mounts the Session attach endpoint and keeps workspace RPC ow
     assert.ok(tool.description.includes(snippet), `remote_workspaces description must mention ${snippet}`);
   }
   assert.match(tool.parameters.properties.hostId.description, /local_\*/);
-  ctx.dshRemoteClient.devices = async () => [];
+  runtime.devices = async () => [];
   const checked = await request('owner', 'selfCheck');
   assert.equal(checked.code, 200);
   assert.deepEqual(JSON.parse(checked.body).result.value, await tool.execute({ action: 'selfCheck' }, { signal }));
   assert.equal((await request('member', 'selfCheck')).code, 403);
+});
+test('remoteClient resolves dsHarnessRemoteClient and propagates real Cordis access errors', () => {
+  const runtime = { name: 'remote-client' };
+  assert.equal(adapter.remoteClient({ get: name => name === adapter.REMOTE_CLIENT_SERVICE ? runtime : undefined }), runtime);
+  assert.equal(adapter.remoteClient({ [adapter.REMOTE_CLIENT_SERVICE]: runtime }), runtime);
+  assert.equal(adapter.remoteClient({ get: () => undefined }), undefined);
+  const uninjectedCordis = new Proxy({ get: () => undefined }, {
+    get(target, prop, receiver) {
+      if (prop === adapter.REMOTE_CLIENT_SERVICE) throw new Error(`cannot get property "${adapter.REMOTE_CLIENT_SERVICE}" without inject`);
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  assert.throws(() => adapter.remoteClient(uninjectedCordis), /without inject/);
 });
 test('invalid quota port configuration fails before registering Host resources', async () => {
   for (const remoteQuotaPort of [null, '48619', 1023, 65536, 48619.5, NaN]) {
