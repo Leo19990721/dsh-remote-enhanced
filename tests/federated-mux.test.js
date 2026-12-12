@@ -6,6 +6,23 @@ import { once } from 'node:events';
 import { registerSessionMux } from '../federated-mux.js';
 import { SessionStreams } from '../client-streams.js';
 
+test('WebServer-admitted mux peers are never reauthenticated or swapped for an owner', () => {
+  const stop = new AbortController(), seen = [];
+  const owner = { principal: { kind: 'owner' }, signal: stop.signal };
+  const member = { ...owner, principal: { kind: 'member' } };
+  let route;
+  const ctx = { connection: { admit() { assert.fail('must not replay admission'); } }, webServer: { registerUpgrade(value) { route = value; } }, effect(factory) { [...factory()]; } };
+  class Upgrade { handleUpgrade() { assert.fail('no test socket should be accepted'); } }
+  registerSessionMux(ctx, { WebSocketServer: Upgrade }, (_, peer) => { seen.push(peer); throw new Error('missing view'); }, stop.signal);
+  assert.equal(route.auth, 'required');
+  const socket = { end(response) { assert.match(response, /403 Forbidden/); } };
+  route.handler({ url: '/dsh-session-hosts/mux?viewId=v' }, socket, undefined, member);
+  route.handler({ url: '/dsh-session-hosts/mux?viewId=v' }, socket, undefined, owner);
+  stop.abort();
+  route.handler({ url: '/dsh-session-hosts/mux?viewId=v' }, socket, undefined, owner);
+  assert.deepEqual(seen, [owner]);
+});
+
 test('many native logical streams share one socket and cancel independently', { timeout: 5000 }, async () => {
   const disposers = [], calls = [], finished = [], stop = new AbortController();
   const peer = { principal: { kind: 'owner' }, signal: stop.signal };

@@ -103,6 +103,23 @@ test('missing native registry leaves original RPC untouched instead of guessing 
   assert.equal(f.rpc.call, call); assert.equal(f.rpc.open, open); assert.equal(f.calls.length, 0);
 });
 
+test('reveal selects the mounted native desktop endpoint on each host generation', async () => {
+  for (const endpoint of ['session/openWorkspacePath', 'desktopFiles/open']) {
+    const calls = [];
+    const typert = carrierRegistry([endpoint]);
+    const rpc = { async call(channel, method, payload) {
+      calls.push([channel, method, payload]);
+      return method === 'attach' ? { ok: true, value: { baseHost: 'local', viewId: 'main' } } : { ok: true };
+    } };
+    const carrier = await installSessionCarrier({ typert, connection: { rpc } });
+    try {
+      assert.equal(carrier.canRevealSavedFile, true);
+      await carrier.revealSavedFile('C:/isolated/file.txt');
+      assert.deepEqual(calls[1], ['/dsh-session-hosts', 'call', { viewId: 'main', endpoint, payload: { args: { request: { path: 'C:/isolated/file.txt', action: 'reveal' } } } }]);
+    } finally { await carrier.dispose(); }
+  }
+});
+
 function revealFixture(localAttach) {
   const calls = [], savedPath = 'C:\\Downloads\\notes.txt';
   const typert = carrierRegistry(['session/openWorkspacePath']);

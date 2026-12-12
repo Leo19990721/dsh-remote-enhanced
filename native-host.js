@@ -10,7 +10,7 @@ import { resolveRemoteQuotaPort } from './federated-quota.js';
 export const inject = ['connection', 'webServer', 'workspaceRegistry', 'sessionController', 'remoteAccess', REMOTE_CLIENT_SERVICE, 'tools', 'typert', 'fileUploads', 'commands', 'subagents'];
 export const RPC_CHANNEL = '/dsh-remote-workspaces';
 // Stamped by build-client.mjs. Keep this in the Host entry, not a cached dependency.
-export const RUNTIME_VERSION = '0.1.19';
+export const RUNTIME_VERSION = '0.1.20';
 export async function apply(ctx, config = {}) {
   const remoteQuotaPort = resolveRemoteQuotaPort(config.remoteQuotaPort);
   await assertInstallation(ctx, RUNTIME_VERSION);

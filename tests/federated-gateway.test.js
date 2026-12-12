@@ -50,6 +50,28 @@ test('native catalog sees both sessions and fork result belongs to the source co
   assert.equal(fork.value.sessionId, gateway.identities.encode('remote', 'session', 'child'));
 });
 
+test('model catalog chooses the local namespace and only falls back for a missing route on the same remote Host', async () => {
+  const unavailable = { ok: false, error: { code: 'gateway/invocation-unavailable' } };
+  const denied = { ok: false, error: { code: 'remote-access/denied' } };
+  for (const [ownEndpoint, peerEndpoint] of [['session/modelCatalog', 'models/catalog'], ['models/catalog', 'session/modelCatalog']]) {
+    const calls = [], releases = [];
+    const make = (host, expected) => ({
+      async call(endpoint, payload) {
+        calls.push([host, endpoint]); assert.deepEqual(payload, { args: {} });
+        if (host === 'denied') return denied;
+        return endpoint === expected ? { ok: true, value: { host } } : unavailable;
+      },
+      release() { releases.push(host); },
+    });
+    const gateway = new FederatedGateway({ local: () => make('local', ownEndpoint), channels: { async retain(host) { return make(host, peerEndpoint); } }, descriptor: ep => ep === ownEndpoint ? {} : undefined });
+    assert.deepEqual(await gateway.modelCatalog('s', owner.signal, owner), { ok: true, value: { host: 'local' } });
+    assert.deepEqual(await gateway.modelCatalog(gateway.identities.encode('pc', 'session', 's'), owner.signal, owner), { ok: true, value: { host: 'pc' } });
+    assert.equal(await gateway.modelCatalog(gateway.identities.encode('denied', 'session', 's'), owner.signal, owner), denied);
+    assert.deepEqual(calls, [['local', ownEndpoint], ['pc', ownEndpoint], ['pc', peerEndpoint], ['denied', ownEndpoint]]);
+    assert.deepEqual(releases, ['local', 'pc', 'denied']);
+  }
+});
+
 test('history snapshot maps only the Session envelope and leaves message data untouched', async () => {
   const { gateway, releases } = fixture();
   const id = gateway.identities.encode('remote', 'session', 'same');

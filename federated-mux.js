@@ -1,13 +1,14 @@
 import { StreamInput } from './federated-input.js';
+import { ownerAdmission } from './owner-route.js';
 
 // Plugin-owned owner-authenticated multiplexed socket. All native Session
 // streams share it; a logical cancellation never closes its sibling streams.
 export function registerSessionMux(ctx, options, viewOf, lifetime) {
   const server = new options.WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024, perMessageDeflate: false });
   const sockets = new Set(), tasks = new Set();
-  const route = { path: '/dsh-session-hosts/mux', handler(request, socket, head) {
-    const admission = ctx.connection.admit(request);
-    if ('rejection' in admission || admission.peer.principal.kind !== 'owner') { socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); return; }
+  const route = { path: '/dsh-session-hosts/mux', auth: 'required', handler(request, socket, head, admittedPeer) {
+    const admission = ownerAdmission(ctx.connection, request, admittedPeer);
+    if ('rejection' in admission) { socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); return; }
     const peer = admission.peer;
     let view;
     try { view = viewOf(new URL(request.url, 'http://dsh.internal').searchParams.get('viewId'), peer); }

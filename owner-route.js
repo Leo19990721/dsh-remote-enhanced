@@ -1,15 +1,21 @@
-// Own the WebRoute in this plugin's context. Keep Connection's authentication
-// and Host/Origin checks, followed by the route's explicit owner check.
+// New WebServer supplies the admitted Peer, including its source policy.
+// Older WebServer only passes the raw request; let Connection admit it.
+export function ownerAdmission(connection, request, admittedPeer) {
+  const admission = admittedPeer === undefined ? connection.admit(request) : { peer: admittedPeer };
+  if ('rejection' in admission) return admission;
+  const peer = admission.peer;
+  return peer?.principal?.kind === 'owner' && !peer.signal.aborted ? { peer } : { rejection: 403 };
+}
+
 export function registerOwnerRoute(ctx, channel, operate) {
   const connection = ctx.connection;
   const route = {
-    kind: 'prefix', path: channel,
-    async handler(request, response) {
-      const admission = connection.admit(request);
+    kind: 'prefix', path: channel, auth: 'required',
+    async handler(request, response, peer) {
+      const admission = ownerAdmission(connection, request, peer);
       if ('rejection' in admission) {
         response.writeHead(admission.rejection); response.end(admission.rejection === 401 ? 'unauthorized' : 'forbidden'); return;
       }
-      if (admission.peer.principal.kind !== 'owner') { response.writeHead(403); response.end('forbidden'); return; }
       const endpoint = new URL(request.url || '/', 'http://dsh.internal').pathname.slice(channel.length + 1);
       if (request.method !== 'POST' || !['snapshot', 'hosts', 'status', 'workspaces', 'sessions', 'select', 'diagnostics', 'selfCheck', 'resourceCheck'].includes(endpoint)) { response.writeHead(404); response.end('not found'); return; }
       if (String(request.headers['content-type'] || '').split(';', 1)[0].trim().toLowerCase() !== 'application/json') { response.writeHead(415); response.end('application/json required'); return; }

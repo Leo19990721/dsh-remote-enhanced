@@ -7,20 +7,33 @@ const vm = require('node:vm');
 const { createRequire } = require('node:module');
 (async () => {
   const resolve = createRequire(path.join(process.env.DSH_INSTALL_DIR, 'package.json'));
-  const frontendManifest = resolve.resolve('@deepseek-ai/dsh-web-frontend/package.json');
-  const frontend = path.dirname(frontendManifest);
-  const html = fs.readFileSync(path.join(frontend, 'dist/index.html'), 'utf8');
-  const entry = html.match(/src="\.\/assets\/(index-[\w-]+\.js)"/)?.[1];
-  assert.ok(entry, 'installed frontend entry must exist');
-  const source = fs.readFileSync(path.join(frontend, 'dist/assets', entry), 'utf8');
-  // SlotCore is in the frontend's static module table. Locate the pure registry
-  // by its named exports, rather than pinning names from one minified build.
-  const exports = /const [\w$]+=Object\.freeze\(Object\.defineProperty\(\{__proto__:null,SlotCore:([\w$]+),SlotOwnershipError:[\w$]+,StaleAuthorizationError:[\w$]+,resolveSlotLabel:[\w$]+,standardHookPropName:([\w$]+)\}/.exec(source);
-  assert.ok(exports, 'installed frontend must expose the SlotCore module table entry');
-  const [, coreName, hookName] = exports;
-  const start = source.lastIndexOf(`function ${hookName}(`, exports.index);
-  assert.ok(start >= 0 && exports.index > start && exports.index - start < 64_000, 'installed SlotCore registry must have the expected bounded shape');
-  const SlotCore = vm.runInNewContext(source.slice(start, exports.index) + `; ${coreName}`, { queueMicrotask }, { timeout: 1000 });
+  let slotEntry;
+  try { slotEntry = resolve.resolve('@deepseek-ai/dsh-client-ui-slots/client'); }
+  catch (error) { if (error.code !== 'MODULE_NOT_FOUND' && error.code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') throw error; }
+  const loadSlotCore = () => {
+    if (slotEntry) {
+      let factory;
+      vm.runInNewContext(fs.readFileSync(slotEntry, 'utf8'), {
+        window: { __ModuleLoader__: { load(row) { factory = row.factory; } } }, queueMicrotask,
+      }, { timeout: 1000 });
+      return factory(name => { throw new Error('Unexpected SlotCore dependency ' + name); }).SlotCore;
+    }
+    const frontendManifest = resolve.resolve('@deepseek-ai/dsh-web-frontend/package.json');
+    const frontend = path.dirname(frontendManifest);
+    const html = fs.readFileSync(path.join(frontend, 'dist/index.html'), 'utf8');
+    const entry = html.match(/src="\.\/assets\/(index-[\w-]+\.js)"/)?.[1];
+    assert.ok(entry, 'installed frontend entry must exist');
+    const source = fs.readFileSync(path.join(frontend, 'dist/assets', entry), 'utf8');
+    // Before the client package existed, the shell exposed SlotCore in its static module table.
+    const exports = /const [\w$]+=Object\.freeze\(Object\.defineProperty\(\{__proto__:null,SlotCore:([\w$]+),SlotOwnershipError:[\w$]+,StaleAuthorizationError:[\w$]+,resolveSlotLabel:[\w$]+,standardHookPropName:([\w$]+)\}/.exec(source);
+    assert.ok(exports, 'installed frontend must expose the SlotCore module table entry');
+    const [, coreName, hookName] = exports;
+    const start = source.lastIndexOf(`function ${hookName}(`, exports.index);
+    assert.ok(start >= 0 && exports.index > start && exports.index - start < 64_000, 'installed SlotCore registry must have the expected bounded shape');
+    return vm.runInNewContext(source.slice(start, exports.index) + `; ${coreName}`, { queueMicrotask }, { timeout: 1000 });
+  };
+  const SlotCore = loadSlotCore();
+  assert.equal(typeof SlotCore, 'function', 'installed SlotCore class is available');
   const core = new SlotCore(), disposers = [];
   const seats = {
     'conversation.view': { kind: 'keyed', scope: 'session' },

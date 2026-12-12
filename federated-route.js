@@ -6,6 +6,7 @@ import { uploadForSession } from './federated-uploads.js';
 import { registerSessionMux } from './federated-mux.js';
 import { SessionPreviews } from './federated-previews.js';
 import { sessionMedia } from './federated-media.js';
+import { ownerAdmission } from './owner-route.js';
 
 export const FEDERATED_CHANNEL = '/dsh-session-hosts';
 
@@ -21,11 +22,10 @@ export function registerFederatedRoute(ctx, options) {
     view.touched = Date.now();
     return view;
   }
-  const route = { kind: 'prefix', path: FEDERATED_CHANNEL, async handler(request, response) {
-    const admission = connection.admit(request);
+  const route = { kind: 'prefix', path: FEDERATED_CHANNEL, auth: 'required', async handler(request, response, admittedPeer) {
+    const admission = ownerAdmission(connection, request, admittedPeer);
     if ('rejection' in admission) { response.writeHead(admission.rejection); response.end(); return; }
     const peer = admission.peer;
-    if (peer.principal.kind !== 'owner') { response.writeHead(403); response.end(); return; }
     const url = new URL(request.url, 'http://dsh.internal');
     const endpoint = url.pathname.slice(FEDERATED_CHANNEL.length + 1);
     if (endpoint === 'upload' && request.method === 'POST') {

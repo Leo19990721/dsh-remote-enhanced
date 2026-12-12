@@ -308,14 +308,15 @@ async function installSessionCarrier(ctx, { fetch: send = globalThis.fetch, sign
   connection.rpc.call = wrappedCall;
   connection.rpc.open = wrappedOpen;
   let disposed = false;
+  const revealEndpoint = () => ['desktopFiles/open', 'session/openWorkspacePath'].find(endpoint => registry.get(endpoint));
   return {
     get viewId() { return viewId; }, baseHost,
     get canSyncWorkspaceOrder() { return !!registry.get('workspace/insertSessionBefore'); },
     readWorkspaceOrder(workspaceId, signal) { return viewCall('workspaceOrderView', { workspaceId }, signal || active); },
     mediaUrl(sessionId, path) { return new URL('dsh-session-hosts/media?' + new URLSearchParams({ viewId, sessionId, path }), document.baseURI).href; },
-    get canRevealSavedFile() { return !!registry.get('session/openWorkspacePath'); },
+    get canRevealSavedFile() { return revealEndpoint() !== undefined; },
     async revealSavedFile(path, signal) {
-      const endpoint = 'session/openWorkspacePath';
+      const endpoint = revealEndpoint();
       const requestSignal = AbortSignal.any([active, ...signal ? [signal] : [], AbortSignal.timeout(15000)]);
       requestSignal.throwIfAborted();
       if (!registry.get(endpoint) || typeof path !== 'string' || !path) throw new Error('Saved file location unavailable.');

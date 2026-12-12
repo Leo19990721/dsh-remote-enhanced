@@ -345,9 +345,18 @@ export class FederatedGateway {
   async modelCatalog(sessionId, signal, peer) {
     this.owner(peer);
     const target = this.identities.decode(sessionId, 'session');
+    const current = 'models/catalog', legacy = 'session/modelCatalog';
+    const endpoint = this.descriptor(current) ? current : legacy;
+    const payload = { args: {} };
     const channel = await this.channel(target.hostId, peer, signal);
-    try { return await channel.call('session/modelCatalog', { args: {} }, signal); }
-    finally { await channel.release?.(); }
+    try {
+      const result = await channel.call(endpoint, payload, signal);
+      // A mixed-version peer need not expose the same namespace as this Host.
+      // An explicit missing invocation is safe to retry for this read only.
+      if (target.hostId === 'local' || result.ok || result.error?.code !== 'gateway/invocation-unavailable') return result;
+      signal.throwIfAborted();
+      return await channel.call(endpoint === current ? legacy : current, payload, signal);
+    } finally { await channel.release?.(); }
   }
   subscriptionQuota(args, signal, peer) {
     return forwardSubscriptionQuota(this, args, signal, peer);

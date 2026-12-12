@@ -135,6 +135,7 @@ test('installed FileUpload, Remote remount, view replacement, and remote prompt 
   const base = `http://127.0.0.1:${server.address().port}/`;
   const uploadPosts = [], attachViews = [], officialPosts = [];
   const globalHost = 'other-global-target';
+  const originalStatus = { mode: 'remote', connected: true, backend: 'harness', target: { deviceId: globalHost } };
   let lastView, serial = 0;
   const rpc = { async call(channel, method, payload, signal) {
     if (channel === '/ds-harness-remote') return { ok: true, value: { mode: 'local' } };
@@ -150,14 +151,20 @@ test('installed FileUpload, Remote remount, view replacement, and remote prompt 
     createElement: () => ({ dataset: {}, remove() {} }), querySelector: () => null };
   const factories = new Map();
   const page = vm.createContext({ console, crypto, document, location: new URL(base), Blob, File, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal,
-    Response, Request, ReadableStream, MutationObserver: class { observe() {} disconnect() {} }, EventSource: class { close() {} },
+    Response, Request, ReadableStream, MutationObserver: class { observe() {} disconnect() {} }, EventSource: class {
+      constructor(url) {
+        assert.equal(url, 'ds-harness-remote/status.events');
+        queueMicrotask(() => { if (!this.closed) this.onmessage?.({ data: JSON.stringify(originalStatus) }); });
+      }
+      close() { this.closed = true; }
+    },
     setTimeout, clearTimeout, setInterval, clearInterval, queueMicrotask, btoa, atob, __ModuleLoader__: { load(row) { factories.set(row.id, row.factory); } },
     async fetch(input, init) {
       const url = new URL(input, base);
       if (url.pathname.endsWith('/dsh-session-hosts/upload')) uploadPosts.push([url.searchParams.get('viewId'), url.searchParams.get('sessionId')]);
       if (url.pathname === '/ds-harness-remote/status' || url.pathname === '/ds-harness-remote/plugin.route') {
         const request = JSON.parse(init.body);
-        const value = request.method === 'status' ? { mode: 'remote', connected: true, backend: 'harness', target: { deviceId: globalHost } } : (() => {
+        const value = request.method === 'status' ? originalStatus : (() => {
           officialPosts.push(request.payload);
           return { status: 200, json: { ok: true, value: { receiptId: 'official', file: { attachmentId: 'official-id', name: 'test', bytes: 1 } } } };
         })();

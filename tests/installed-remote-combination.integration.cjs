@@ -96,6 +96,30 @@ function createLoopbackHandler(allowedPorts) {
   const remotePkg = req('ds-harness-remote/package.json');
   const remote = await import(pathToFileURL(req.resolve('ds-harness-remote')).href);
 
+  // Exercise the community Host bridge itself; this is not an Enhanced alias.
+  for (const [version, native, alternate] of [
+    ['0.2.2-rc.5', 'session/modelCatalog', 'models/catalog'],
+    ['0.3.0-rc.1', 'models/catalog', 'session/modelCatalog'],
+  ]) {
+    const dispatched = [];
+    const bridge = new remote.HarnessRemoteBridge({
+      async dispatch(endpoint) {
+        dispatched.push(endpoint);
+        return endpoint === native ? { ok: true, value: { groups: [], failures: [] } }
+          : { ok: false, error: { code: 'gateway/invocation-unavailable' } };
+      },
+      failure: error => ({ code: error.code }),
+    }, async () => {}, undefined, version);
+    try {
+      assert.equal((await bridge.call({ endpoint: alternate, payload: { args: {} } })).ok, true);
+      for (const endpoint of ['session/openWorkspacePath', 'desktopFiles/open']) {
+        await assert.rejects(bridge.call({ endpoint, payload: { args: { request: { path: 'C:/fixture/file.txt', action: 'reveal' } } } }), { code: 'METHOD_NOT_ALLOWED' });
+      }
+      assert.deepEqual(dispatched, [alternate, native], 'Remote desktop open is denied before the native dispatcher');
+    } finally { bridge.closeAll(); }
+  }
+  console.log(`PASS community bridge ${remotePkg.version}: both model aliases work, remote desktop open is denied`);
+
   const candidateDir = process.env.DSH_CANDIDATE_DIR || join(__dirname, '..');
   const loadCandidate = name => import(pathToFileURL(join(candidateDir, name)).href);
 

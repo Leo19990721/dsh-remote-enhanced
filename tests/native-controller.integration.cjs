@@ -11,7 +11,10 @@ const { pathToFileURL } = require('node:url');
   assert.ok(install, 'Run under the installed Electron Node runtime');
   const resolve = createRequire(path.join(install, 'package.json'));
   const { Context } = resolve('@deepseek-ai/cordis');
-  const api = await import(pathToFileURL(resolve.resolve('@deepseek-ai/dsh-api-gateway/client')).href);
+  const load = id => import(pathToFileURL(resolve.resolve(id)).href);
+  const api = await load('@deepseek-ai/dsh-api-gateway/client');
+  const { installConnection } = await load('@deepseek-ai/dsh-client-connection/client');
+  const { TypertRegistry } = await load('@deepseek-ai/dsh-typert-registry');
   const candidateDir = process.env.DSH_CANDIDATE_DIR || path.join(__dirname, '..');
   const { FederatedGateway } = await import(pathToFileURL(path.join(candidateDir, 'federated-gateway.js')).href);
   let factory;
@@ -89,29 +92,36 @@ const { pathToFileURL } = require('node:url');
     // Verify native ClientRemoteEvents + SessionManager.handleSessionAdded / refreshList
     // against kind-less archived projections (as emitted by ds-harness-remote@0.6.10)
     // and ensure repeated refreshes do not re-emit unchanged sessions or throw AggregateError.
-    const remoteEventsPath = path.join(install, 'node_modules/@deepseek-ai/dsh-api-gateway/lib/types/client/remote-events.js');
-    const { ClientRemoteEvents } = await import(pathToFileURL(remoteEventsPath).href);
     const archivedItems = [
       { sessionId: 'active-1', updatedAt: 100, running: false, blank: false, agentAvailable: false, projections: { kind: 'cached', asOfSeq: 5, values: { title: 'Active Remote' } } },
       { sessionId: 'archived-1', updatedAt: 90, running: false, blank: false, agentAvailable: false, projections: { asOfSeq: 3, values: { title: 'Archived Remote' } }, title: 'Archived Remote' },
       { sessionId: 'archived-no-seq', updatedAt: 85, running: false, blank: false, agentAvailable: false, projections: { values: { title: 'Archived No Seq' } } },
       { sessionId: 'archived-empty', updatedAt: 80, running: false, blank: false, agentAvailable: false, projections: { values: {} } },
     ];
+    const catalogGate = Promise.withResolvers();
     const eventGateway = new FederatedGateway({
       local: () => ({
         call: async () => ({ ok: true, value: { items: [] } }),
-        open: async (_ep, _pl, sig) => (async function* () {
-          yield { type: 'ready', clientId: 'local-ev', host: { home: 'C:/' } };
-          await new Promise(r => sig.addEventListener('abort', r, { once: true }));
+        open: async (endpoint, _payload, signal) => (async function* () {
+          if (endpoint === '$events') yield { type: 'ready', clientId: 'local-ev', host: { home: 'C:/' } };
+          else if (endpoint === 'session/control') yield { type: 'baseline', value: { projections: {} } };
+          else assert.fail(`Unexpected fixture stream: ${endpoint}`);
+          if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
         })(),
       }),
       channels: {
         async retain() {
           return {
-            call: async ep => ep === 'session/list' ? { ok: true, value: { items: archivedItems.map(item => ({ ...item })) } } : { ok: true, value: {} },
-            open: async (_ep, _pl, sig) => (async function* () {
-              yield { type: 'ready', clientId: 'remote-ev', host: { home: 'C:/' } };
-              await new Promise(r => sig.addEventListener('abort', r, { once: true }));
+            call: async ep => {
+              if (ep !== 'session/list') return { ok: true, value: {} };
+              await catalogGate.promise;
+              return { ok: true, value: { items: archivedItems.map(item => ({ ...item })) } };
+            },
+            open: async (endpoint, _payload, signal) => (async function* () {
+              if (endpoint === '$events') yield { type: 'ready', clientId: 'remote-ev', host: { home: 'C:/' } };
+              else if (endpoint === 'session/control') yield { type: 'baseline', value: { projections: {} } };
+              else assert.fail(`Unexpected fixture stream: ${endpoint}`);
+              if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
             })(),
             release: async () => {},
           };
@@ -121,47 +131,38 @@ const { pathToFileURL } = require('node:url');
       descriptor: () => ({ parameters: [], result: {} }),
     });
     const evCtx = new Context();
-    let runGen;
-    const evConn = {
-      generation: { getSnapshot: () => undefined, subscribe: () => () => {} },
-      registerGenerationSource(fn) { runGen = fn; return () => {}; },
-      rpc: { call: async () => ({ ok: true, value: {} }) },
-    };
-    const remoteEvents = new ClientRemoteEvents(evCtx, evConn, (ep, pl, sig) => eventGateway.open(ep, pl, sig, owner));
-    const listenerErrors = [];
-    const addedEvents = [];
+    const listenerErrors = [], addedEvents = [];
     const origError = console.error;
     console.error = (...args) => listenerErrors.push(args);
-    const evRemote = {
-      $on: (ev, fn) => remoteEvents.subscribe(evCtx, ev, (...args) => {
-        if (ev === 'api-session/added') addedEvents.push(args[0]);
-        return fn(...args);
-      }),
-      $stream: () => ({ start() {}, restart() {}, dispose: async () => {} }),
-      commands: {},
-      subagents: {},
-      session: {
-        list: args => eventGateway.call('session/list', { args: { _request: args } }, owner.signal, owner),
-        follow: () => ({ async *[Symbol.asyncIterator]() {} }),
-        control: () => ({ async *[Symbol.asyncIterator]() {} }),
-      },
-    };
     const evSetup = evCtx.plugin({ apply(scope) {
-      scope.provide('connection', evConn);
-      scope.provide('remote', evRemote);
-      scope.provide('typert', { contexts: { registerClient() {} } });
+      installConnection(scope, { interactions: 'answer', transport: { rpc: {
+        call: (_channel, endpoint, payload, signal) => eventGateway.call(endpoint, payload, signal, owner),
+        open: (_channel, endpoint, payload, signal) => eventGateway.open(endpoint, payload, signal, owner),
+      } } });
+      new TypertRegistry(scope);
       scope.provide('fileUpload', {});
-      scope.provide('remote.commands', evRemote.commands);
-      scope.provide('remote.session', evRemote.session);
-      scope.provide('remote.subagents', evRemote.subagents);
     } });
     await evSetup.inertia;
-    const evFiber = evCtx.plugin(entry);
-    await evFiber.inertia;
-    const evStop = new AbortController();
-    const genTask = runGen(evStop.signal, () => {});
+    const evApi = evCtx.plugin(api); await evApi.inertia;
+    const evRemote = evCtx.get('remote');
+    for (const name of ['dsh-api-session-controller', 'dsh-commands', 'dsh-subagent']) {
+      await evRemote.$mount((await load(`@deepseek-ai/${name}/remote`)).default);
+    }
+    const published = Promise.withResolvers();
+    const collector = evCtx.plugin({ inject: ['remote'], apply(scope) {
+      scope.remote.$on('api-session/added', summary => {
+        addedEvents.push(summary);
+        if (addedEvents.length === archivedItems.length) published.resolve();
+      });
+    } });
+    await collector.inertia;
+    const evFiber = evCtx.plugin(entry); await evFiber.inertia;
+    assert.equal(evFiber.state, 2);
     try {
-      await new Promise(r => setTimeout(r, 150));
+      catalogGate.resolve();
+      let deadline;
+      try { await Promise.race([published.promise, new Promise((_, reject) => { deadline = setTimeout(() => reject(new Error(`Native event delivery timed out (${addedEvents.length} rows)`)), 2000); })]); }
+      finally { clearTimeout(deadline); }
       const evSessions = evCtx.get('sessions');
       await evSessions.refresh();
       await evSessions.refresh();
@@ -175,9 +176,9 @@ const { pathToFileURL } = require('node:url');
       assert.ok(snap.byId[eventGateway.identities.encode('remote', 'session', 'archived-empty')]);
     } finally {
       console.error = origError;
-      evStop.abort();
-      await genTask.catch(() => {});
+      await collector.dispose();
       await evFiber.dispose();
+      await evApi.dispose();
       await evSetup.dispose();
     }
     console.log('PASS native ClientSessions retains local/remote bindings simultaneously, handles archived projections without AggregateError, and routes commands independently');

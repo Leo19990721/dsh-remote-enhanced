@@ -23,6 +23,8 @@ const { once } = require('node:events');
   const loopbackCalls = [];
   const definitions = await Promise.all(['dsh-api-workspace-files', 'dsh-office-kit', 'dsh-api-session-controller'].map(name => load('@deepseek-ai/' + name + '/remote')));
   const descriptors = new Map(definitions.flatMap(row => row.default.descriptors.map(d => [d.namespace + '/' + d.method, d])));
+  const revealEndpoint = ['desktopFiles/open', 'session/openWorkspacePath'].find(endpoint => descriptors.has(endpoint));
+  assert.ok(revealEndpoint, 'native desktop reveal descriptor is installed');
   const stop = new AbortController(), peer = { principal: { kind: 'owner' }, signal: stop.signal }, calls = [], releases = [];
   const file = new Uint8Array(4 * 1024 * 1024 + 17).fill(129), localFile = new Uint8Array([1, 2, 3]);
   const raw = host => ({ query: operation => operation({ client: { rpc: async (_method, payload) => {
@@ -32,7 +34,7 @@ const { once } = require('node:events');
     throw new Error('Native file confirmation must not call upstream /open');
   } } }, stop.signal), async call(endpoint, payload) {
     calls.push([host, endpoint, payload]); const data = host === 'local' ? localFile : file, args = payload.args;
-    if (endpoint === 'session/openWorkspacePath') {
+    if (endpoint === revealEndpoint) {
       assert.equal(host, 'local');
       return { ok: true, value: { opened: true } };
     }
@@ -85,7 +87,7 @@ const { once } = require('node:events');
     vm.runInNewContext(nativeSource.replace('return module.exports', 'module.exports.testExportName = exportName;return module.exports'), {
       window: { ...shell, __ModuleLoader__: { load(row) { nativeFactory = row.factory; } } }, Blob, URL, AbortController, TextEncoder,
     });
-    const nativeFiles = nativeFactory(name => name === '@deepseek-ai/dsh-client-ui-primitives' ? {} : (() => { throw new Error('Unexpected saving dependency ' + name); })());
+    const nativeFiles = nativeFactory(name => ['@deepseek-ai/dsh-client-ui-primitives', '@deepseek-ai/dsh-client-ui-primitives/client'].includes(name) ? {} : (() => { throw new Error('Unexpected saving dependency ' + name); })());
     const fileDisposers = [];
     nativeFiles.apply({ provide(name, value) { if (name === 'fileActions') actions = value; }, effect(run) { fileDisposers.push(run()); }, inject() {} });
     const { installSessionResources } = await import('../client-resources.js');
@@ -180,9 +182,9 @@ const { once } = require('node:events');
         assert.equal(nativeRequest.name, 'same.png'); assert.equal(nativeRequest.mode, 'download');
         const [notice, success, action] = notices.at(-1);
         assert.equal(notice, 'menu.downloaded'); assert.equal(success, true); assert.equal(action.label, 'menu.reveal');
-        assert.ok(calls.every(row => row[1] !== 'session/openWorkspacePath'), 'saving alone does not reveal');
+        assert.ok(calls.every(row => row[1] !== revealEndpoint), 'saving alone does not reveal');
         phase = 'reveal saved copy'; await action.run();
-        assert.deepEqual(calls.at(-1), ['local', 'session/openWorkspacePath', { args: { request: { path: savedPath, action: 'reveal' } } }]);
+        assert.deepEqual(calls.at(-1), ['local', revealEndpoint, { args: { request: { path: savedPath, action: 'reveal' } } }]);
         await assert.rejects(fetch(nativeRequest.url), /fetch failed/);
         assert.ok(loopbackCalls.every(([, op]) => ['describe', 'close'].includes(op)), 'no remote OS action or business POST');
         assert.ok(calls.filter(row => row[2].args.path === proposed).every(row => row[0] === 'pc' && row[2].args.workspaceFileScopeId === 's'));

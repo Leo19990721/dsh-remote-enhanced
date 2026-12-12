@@ -21,8 +21,10 @@ const { once } = require('node:events');
   const { installSessionCarrier } = await import('../client-carrier.js');
   const { installSessionModels } = await import('../client-models.js');
   const remotes = [];
-  for (const name of ['dsh-api-session-controller', 'dsh-api-workspace-controller', 'dsh-commands', 'dsh-subagent']) remotes.push((await load('@deepseek-ai/' + name + '/remote')).default);
+  for (const name of ['dsh-api-session-controller', 'dsh-api-workspace-controller', 'dsh-api-settings-controller', 'dsh-commands', 'dsh-subagent']) remotes.push((await load('@deepseek-ai/' + name + '/remote')).default);
   const descriptors = new Map(remotes.flatMap(row => row.descriptors.map(d => [d.namespace + '/' + d.method, d])));
+  const modelEndpoint = descriptors.has('models/catalog') ? 'models/catalog' : 'session/modelCatalog';
+  const peerModelEndpoint = modelEndpoint === 'models/catalog' ? 'session/modelCatalog' : 'models/catalog';
   const calls = [], sockets = [], ownerStop = new AbortController();
   const owner = { principal: { kind: 'owner' }, signal: ownerStop.signal };
   const quotaCalls = [], handles = new Map(), closedHandles = [];
@@ -53,7 +55,10 @@ const { once } = require('node:events');
         if (hostId === 'remote' && lateCatalog) items.push({ sessionId: 'late', updatedAt: 2, running: false, blank: false, agentAvailable: true, projections: { kind: 'cached', asOfSeq: -1, values: { title: 'Late remote Session' } } });
         return { ok: true, value: { items } };
       }
-      if (endpoint === 'session/modelCatalog') return { ok: true, value: { groups: [{ id: hostId, name: hostId, models: [{ id: 'm', name: hostId + ' model' }] }], failures: [] } };
+      if (endpoint === 'session/modelCatalog' || endpoint === 'models/catalog') {
+        if (endpoint !== (hostId === 'local' ? modelEndpoint : peerModelEndpoint)) return { ok: false, error: { code: 'gateway/invocation-unavailable', message: 'No such fixture method', details: {} } };
+        return { ok: true, value: { groups: [{ id: hostId, name: hostId, models: [{ id: 'm', name: hostId + ' model' }] }], failures: [] } };
+      }
       return { ok: true, value: undefined };
     },
     async open(endpoint, payload, signal) { return (async function* () {
@@ -142,7 +147,7 @@ const { once } = require('node:events');
     const before = sessions.retain('same', { source: 'mainView' }); await before.ready;
     const binding = before.binding;
     assert.ok(sockets.some(url => url.includes('/api/remote.mux')));
-    const models = browserModule('@deepseek-ai/dsh-client-ui-model-selection', { ...modules, '@deepseek-ai/dsh-client-ui-primitives': {}, '@deepseek-ai/dsh-util-values': r('@deepseek-ai/dsh-util-values') });
+    const models = browserModule('@deepseek-ai/dsh-client-ui-model-selection', { ...modules, '@deepseek-ai/dsh-client-ui-primitives': {}, '@deepseek-ai/dsh-client-ui-primitives/client': {}, '@deepseek-ai/dsh-util-values': r('@deepseek-ai/dsh-util-values') });
     const modelFiber = ctx.plugin(models.ModelDirectoryResolver); fibers.push(modelFiber); await modelFiber.inertia; assert.equal(modelFiber.state, 2);
     const uiSetup = ctx.plugin({ apply(scope) {
       scope.provide('slots', { entries: () => [], inject(_key, factory) { scope.effect(factory); }, subscribe: () => () => {} });

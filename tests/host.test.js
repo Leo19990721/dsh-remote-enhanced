@@ -31,14 +31,14 @@ test('Remote 0.6.10 mounts the Session attach endpoint via dsHarnessRemoteClient
   const signal = new AbortController().signal;
   const { Readable } = await import('node:stream');
   const { EventEmitter } = await import('node:events');
-  async function request(kind, action = 'status', path = '/dsh-remote-workspaces') {
+  async function request(kind, action = 'status', path = '/dsh-remote-workspaces', admittedPeer) {
     const req = Readable.from([JSON.stringify({ type: 'client-request', rpcId: 'test', method: action, payload: {} })]);
     Object.assign(req, { url: `${path}/${action}`, method: 'POST', headers: { 'content-type': 'application/json' }, admission: { peer: { principal: { kind }, signal } } });
     const res = Object.assign(new EventEmitter(), {
       body: '', writeHead(code) { this.code = code; }, write(chunk) { this.body += Buffer.from(chunk).toString('utf8'); return true; },
       end(body) { if (body) this.write(body); this.writableEnded = true; },
     });
-    await routes.get(path).handler(req, res);
+    await routes.get(path).handler(req, res, admittedPeer);
     return res;
   }
   assert.equal(routes.get('/dsh-session-hosts')?.kind, 'prefix');
@@ -50,6 +50,14 @@ test('Remote 0.6.10 mounts the Session attach endpoint via dsHarnessRemoteClient
   assert.match(attachResult.value.viewId, /^[\da-f-]{36}$/);
   const denied = await request('member');
   assert.equal(denied.code, 403);
+  const supplied = kind => ({ principal: { kind }, signal });
+  // Re-admitting would return the opposite Peer and change the authorization decision.
+  assert.equal(routes.get('/dsh-remote-workspaces').auth, 'required');
+  assert.equal(routes.get('/dsh-session-hosts').auth, 'required');
+  assert.equal((await request('member', 'status', '/dsh-remote-workspaces', supplied('owner'))).code, 200);
+  assert.equal((await request('owner', 'status', '/dsh-remote-workspaces', supplied('member'))).code, 403);
+  assert.equal((await request('member', 'attach', '/dsh-session-hosts', supplied('owner'))).code, 200);
+  assert.equal((await request('owner', 'attach', '/dsh-session-hosts', supplied('member'))).code, 403);
   const allowed = JSON.parse((await request('owner')).body).result;
   const same = await tool.execute({ action: 'status' }, { signal });
   assert.equal(allowed.ok, true); assert.deepEqual(allowed.value, same);
