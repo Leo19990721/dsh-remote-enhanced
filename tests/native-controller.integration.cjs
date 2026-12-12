@@ -12,7 +12,8 @@ const { pathToFileURL } = require('node:url');
   const resolve = createRequire(path.join(install, 'package.json'));
   const { Context } = resolve('@deepseek-ai/cordis');
   const api = await import(pathToFileURL(resolve.resolve('@deepseek-ai/dsh-api-gateway/client')).href);
-  const { FederatedGateway } = await import('../federated-gateway.js');
+  const candidateDir = process.env.DSH_CANDIDATE_DIR || path.join(__dirname, '..');
+  const { FederatedGateway } = await import(pathToFileURL(path.join(candidateDir, 'federated-gateway.js')).href);
   let factory;
   const context = { window: { __ModuleLoader__: { load(row) { factory = row.factory; } } }, console, queueMicrotask, AbortController, AbortSignal, setTimeout, clearTimeout, Symbol, Promise };
   vm.runInNewContext(fs.readFileSync(resolve.resolve('@deepseek-ai/dsh-api-session-controller/client'), 'utf8'), context);
@@ -84,6 +85,101 @@ const { pathToFileURL } = require('node:url');
     foreign.release();
     assert.equal(sessions.binding('same'), local.binding);
     local.release();
-    console.log('PASS native ClientSessions retains local/remote bindings simultaneously and routes commands independently');
+
+    // Verify native ClientRemoteEvents + SessionManager.handleSessionAdded / refreshList
+    // against kind-less archived projections (as emitted by ds-harness-remote@0.6.10)
+    // and ensure repeated refreshes do not re-emit unchanged sessions or throw AggregateError.
+    const remoteEventsPath = path.join(install, 'node_modules/@deepseek-ai/dsh-api-gateway/lib/types/client/remote-events.js');
+    const { ClientRemoteEvents } = await import(pathToFileURL(remoteEventsPath).href);
+    const archivedItems = [
+      { sessionId: 'active-1', updatedAt: 100, running: false, blank: false, agentAvailable: false, projections: { kind: 'cached', asOfSeq: 5, values: { title: 'Active Remote' } } },
+      { sessionId: 'archived-1', updatedAt: 90, running: false, blank: false, agentAvailable: false, projections: { asOfSeq: 3, values: { title: 'Archived Remote' } }, title: 'Archived Remote' },
+      { sessionId: 'archived-no-seq', updatedAt: 85, running: false, blank: false, agentAvailable: false, projections: { values: { title: 'Archived No Seq' } } },
+      { sessionId: 'archived-empty', updatedAt: 80, running: false, blank: false, agentAvailable: false, projections: { values: {} } },
+    ];
+    const eventGateway = new FederatedGateway({
+      local: () => ({
+        call: async () => ({ ok: true, value: { items: [] } }),
+        open: async (_ep, _pl, sig) => (async function* () {
+          yield { type: 'ready', clientId: 'local-ev', host: { home: 'C:/' } };
+          await new Promise(r => sig.addEventListener('abort', r, { once: true }));
+        })(),
+      }),
+      channels: {
+        async retain() {
+          return {
+            call: async ep => ep === 'session/list' ? { ok: true, value: { items: archivedItems.map(item => ({ ...item })) } } : { ok: true, value: {} },
+            open: async (_ep, _pl, sig) => (async function* () {
+              yield { type: 'ready', clientId: 'remote-ev', host: { home: 'C:/' } };
+              await new Promise(r => sig.addEventListener('abort', r, { once: true }));
+            })(),
+            release: async () => {},
+          };
+        },
+      },
+      hosts: async () => [{ hostId: 'remote', name: 'Remote-PC', online: true }],
+      descriptor: () => ({ parameters: [], result: {} }),
+    });
+    const evCtx = new Context();
+    let runGen;
+    const evConn = {
+      generation: { getSnapshot: () => undefined, subscribe: () => () => {} },
+      registerGenerationSource(fn) { runGen = fn; return () => {}; },
+      rpc: { call: async () => ({ ok: true, value: {} }) },
+    };
+    const remoteEvents = new ClientRemoteEvents(evCtx, evConn, (ep, pl, sig) => eventGateway.open(ep, pl, sig, owner));
+    const listenerErrors = [];
+    const addedEvents = [];
+    const origError = console.error;
+    console.error = (...args) => listenerErrors.push(args);
+    const evRemote = {
+      $on: (ev, fn) => remoteEvents.subscribe(evCtx, ev, (...args) => {
+        if (ev === 'api-session/added') addedEvents.push(args[0]);
+        return fn(...args);
+      }),
+      $stream: () => ({ start() {}, restart() {}, dispose: async () => {} }),
+      commands: {},
+      subagents: {},
+      session: {
+        list: args => eventGateway.call('session/list', { args: { _request: args } }, owner.signal, owner),
+        follow: () => ({ async *[Symbol.asyncIterator]() {} }),
+        control: () => ({ async *[Symbol.asyncIterator]() {} }),
+      },
+    };
+    const evSetup = evCtx.plugin({ apply(scope) {
+      scope.provide('connection', evConn);
+      scope.provide('remote', evRemote);
+      scope.provide('typert', { contexts: { registerClient() {} } });
+      scope.provide('fileUpload', {});
+      scope.provide('remote.commands', evRemote.commands);
+      scope.provide('remote.session', evRemote.session);
+      scope.provide('remote.subagents', evRemote.subagents);
+    } });
+    await evSetup.inertia;
+    const evFiber = evCtx.plugin(entry);
+    await evFiber.inertia;
+    const evStop = new AbortController();
+    const genTask = runGen(evStop.signal, () => {});
+    try {
+      await new Promise(r => setTimeout(r, 150));
+      const evSessions = evCtx.get('sessions');
+      await evSessions.refresh();
+      await evSessions.refresh();
+      await new Promise(r => setTimeout(r, 80));
+      assert.deepEqual(listenerErrors, [], 'native ClientRemoteEvents api-session/added listener must never throw AggregateError');
+      assert.equal(addedEvents.length, 4, 'unchanged catalog rows must not be re-emitted on subsequent refreshes');
+      const snap = evSessions.list.getSnapshot();
+      assert.equal(snap.byId[eventGateway.identities.encode('remote', 'session', 'archived-1')]?.title, 'Archived Remote');
+      assert.equal(snap.byId[eventGateway.identities.encode('remote', 'session', 'archived-no-seq')]?.title, 'Archived No Seq');
+      assert.equal(snap.byId[eventGateway.identities.encode('remote', 'session', 'active-1')]?.title, 'Active Remote');
+      assert.ok(snap.byId[eventGateway.identities.encode('remote', 'session', 'archived-empty')]);
+    } finally {
+      console.error = origError;
+      evStop.abort();
+      await genTask.catch(() => {});
+      await evFiber.dispose();
+      await evSetup.dispose();
+    }
+    console.log('PASS native ClientSessions retains local/remote bindings simultaneously, handles archived projections without AggregateError, and routes commands independently');
   } finally { await fiber.dispose(); await setup.dispose(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -427,3 +427,116 @@ test('non-owner cannot invoke or subscribe through the aggregate carrier', async
   await assert.rejects(gateway.open('session/control', { args: {} }, owner.signal, member)[Symbol.asyncIterator]().next(), /OWNER_REQUIRED/);
   assert.deepEqual(calls, []);
 });
+
+test('summary normalizes only remote ds-harness-remote archived-trimmed projections while preserving native blocks', () => {
+  const { gateway } = fixture();
+  const sequenced = { kind: 'sequenced', asOfSeq: 7, values: { title: 'Live' } };
+  const cached = { kind: 'cached', asOfSeq: 4, values: { title: 'Cold' } };
+  assert.deepEqual(gateway.summary('remote', { sessionId: 's1', projections: sequenced }).projections, sequenced);
+  assert.deepEqual(gateway.summary('remote', { sessionId: 's2', projections: cached }).projections, cached);
+  // Matches ds-harness-remote stripArchivedSessionProjections output:
+  // with valid asOfSeq -> native hintsOf('cached', ...); without asOfSeq -> title hint only (no fabricated -1); empty -> omitted
+  assert.deepEqual(gateway.summary('remote', { sessionId: 's3', projections: { asOfSeq: 3, values: { title: 'Archived' } } }).projections, { kind: 'cached', asOfSeq: 3, values: { title: 'Archived' } });
+  const noSeq = gateway.summary('remote', { sessionId: 's4', projections: { values: { title: 'Archived No Seq' } } });
+  assert.equal('projections' in noSeq, false);
+  assert.equal(noSeq.title, 'Archived No Seq');
+  assert.equal('projections' in gateway.summary('remote', { sessionId: 's5', projections: { values: {} } }), false);
+  // Local rows and non-archived native/invalid blocks are NEVER silently rewritten to cached
+  const localTrimmed = { asOfSeq: 3, values: { title: 'Local' } };
+  assert.deepEqual(gateway.summary('local', { sessionId: 'l1', projections: localTrimmed }).projections, localTrimmed);
+  const badSequenced = { kind: 'sequenced', asOfSeq: 'bad', values: { title: 'Invalid' } };
+  assert.deepEqual(gateway.summary('remote', { sessionId: 's7', projections: badSequenced }).projections, badSequenced);
+  const deferred = { kind: 'migration-required', values: { title: 'Deferred' } };
+  assert.deepEqual(gateway.summary('remote', { sessionId: 's8', projections: deferred }).projections, deferred);
+});
+
+test('refreshCatalog publishes only incremental deltas across repeated refreshes and reconnects', { timeout: 2500 }, async t => {
+  const { gateway } = fixture();
+  const events = new StreamQueue();
+  let remoteItems = [
+    { sessionId: 's1', updatedAt: 10, running: false, blank: false, agentAvailable: false, projections: { asOfSeq: 2, values: { title: 'Archived One' } } },
+    { sessionId: 's2', updatedAt: 20, running: false, blank: false, agentAvailable: true, projections: { kind: 'sequenced', asOfSeq: 5, values: { title: 'Active Two' } } },
+  ];
+  let generation = 0;
+  let dropRemote;
+  gateway.channels.retain = async () => ({
+    async call(endpoint) {
+      if (endpoint === 'session/list') return { ok: true, value: { items: remoteItems.map(item => ({ ...item })) } };
+      return { ok: true, value: {} };
+    },
+    async *open(endpoint, _payload, signal) {
+      if (endpoint !== '$events') return;
+      const current = ++generation;
+      yield { type: 'ready', clientId: `remote-${current}`, host: { home: 'C:/' } };
+      if (current === 1) {
+        const drop = new AbortController();
+        dropRemote = () => drop.abort();
+        yield* events.iterate(AbortSignal.any([signal, drop.signal]));
+        if (drop.signal.aborted) throw new Error('synthetic remote disconnect');
+        return;
+      }
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    },
+    release: async () => {},
+  });
+
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  const received = [];
+  let wake;
+  const pump = (async () => {
+    for await (const frame of gateway.open('$events', { args: {} }, stop.signal, owner)) {
+      received.push(frame);
+      wake?.();
+      wake = undefined;
+    }
+  })();
+  const waitFor = async (predicate, timeoutMs = 1500) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error('Timed out waiting for event condition');
+      await new Promise(resolve => {
+        const timer = setTimeout(() => { wake = undefined; resolve(); }, Math.min(remaining, 25));
+        wake = () => { clearTimeout(timer); resolve(); };
+      });
+    }
+  };
+  const added = () => received.filter(frame => frame.event === 'api-session/added').map(frame => frame.args[0]);
+  const s1Id = gateway.identities.encode('remote', 'session', 's1');
+  const s2Id = gateway.identities.encode('remote', 'session', 's2');
+  const s3Id = gateway.identities.encode('remote', 'session', 's3');
+
+  try {
+    // 1. Cold start emits both remote sessions once, with normalized kind: 'cached' on s1
+    await waitFor(() => added().length === 2);
+    assert.deepEqual(added().map(s => s.sessionId), [s1Id, s2Id]);
+    assert.deepEqual(added()[0].projections, { kind: 'cached', asOfSeq: 2, values: { title: 'Archived One' } });
+    assert.deepEqual(added()[1].projections, { kind: 'sequenced', asOfSeq: 5, values: { title: 'Active Two' } });
+
+    // 2. Repeated session/list with identical catalog emits ZERO redundant api-session/added frames
+    const list1 = await gateway.call('session/list', { args: { _request: {} } }, stop.signal, owner);
+    assert.equal(list1.value.items.find(row => row.sessionId === s1Id).projections.kind, 'cached');
+    await gateway.catalogInflight;
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(added().length, 2, 'identical catalog refresh must not re-emit unchanged sessions');
+
+    // 3. Live status flips s2 -> running:true; then remote disconnects and reconnects with s2 finished (running:false) + new s3
+    events.push({ type: 'emit', event: 'api-session/status', args: ['s2', true] });
+    await waitFor(() => received.some(frame => frame.event === 'api-session/status' && frame.args[0] === s2Id && frame.args[1] === true));
+    remoteItems = [
+      remoteItems[0], // unchanged s1 must NOT be re-emitted after reconnect
+      remoteItems[1], // s2 returned to running:false while offline -> MUST reconcile because live status invalidated it
+      { sessionId: 's3', updatedAt: 30, running: false, blank: true, agentAvailable: true },
+    ];
+    dropRemote();
+    await waitFor(() => added().length === 4, 1500);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(added().length, 4, 'unchanged s1 must not be re-emitted on reconnect');
+    assert.deepEqual(added().slice(2).map(s => s.sessionId), [s2Id, s3Id]);
+    assert.equal(added()[2].running, false);
+  } finally {
+    stop.abort();
+    await pump;
+  }
+});

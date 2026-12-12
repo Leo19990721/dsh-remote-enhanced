@@ -90,7 +90,7 @@ export class FederatedGateway {
           if (!updates.size) this.catalogStatus.delete(hostId);
         }
         this.catalogs.set(hostId, result.value.items); this.catalogErrors.delete(hostId);
-        for (const row of result.value.items) this.events.emit({ type: 'emit', event: 'api-session/added', args: [this.catalogSummary(hostId, row)] });
+        this.events.publishCatalog(hostId, result.value.items.map(row => this.catalogSummary(hostId, row)));
         return true;
       } catch (error) {
         if (this.catalogReads.get(hostId) !== job) return false;
@@ -306,7 +306,20 @@ export class FederatedGateway {
   summary(hostId, row) {
     const result = { ...row, sessionId: this.identities.encode(hostId, 'session', row.sessionId) };
     if (row.parentSessionId !== undefined) result.parentSessionId = this.identities.encode(hostId, 'session', row.parentSessionId);
-    if (row.projections !== undefined) result.projections = this.projection(hostId, row.projections);
+    if (row.projections === undefined) return result;
+    if (hostId !== 'local' && isTrimmedArchivedProjections(row.projections)) {
+      const title = row.projections.values.title;
+      if (title === undefined || title === '') {
+        delete result.projections;
+      } else if (Number.isSafeInteger(row.projections.asOfSeq) && row.projections.asOfSeq >= -1 && !Object.is(row.projections.asOfSeq, -0)) {
+        result.projections = { kind: 'cached', asOfSeq: row.projections.asOfSeq, values: { title } };
+      } else {
+        delete result.projections;
+        if (typeof result.title !== 'string' || !result.title) result.title = title;
+      }
+      return result;
+    }
+    result.projections = this.projection(hostId, row.projections);
     return result;
   }
   workspace(host, row) {
@@ -358,4 +371,15 @@ export class FederatedGateway {
     }
     return this.result(host.hostId, endpoint, frame, descriptor);
   }
+}
+
+// Match only ds-harness-remote's stripArchivedSessionProjections shape:
+// `{ asOfSeq?, values: {} | { title: string } }` without `kind`.
+function isTrimmedArchivedProjections(block) {
+  if (!block || typeof block !== 'object' || Array.isArray(block) || Object.hasOwn(block, 'kind')) return false;
+  if (!Object.keys(block).every(key => key === 'asOfSeq' || key === 'values')) return false;
+  const values = block.values;
+  if (!values || typeof values !== 'object' || Array.isArray(values)) return false;
+  const valueKeys = Object.keys(values);
+  return valueKeys.length === 0 || (valueKeys.length === 1 && valueKeys[0] === 'title' && typeof values.title === 'string');
 }

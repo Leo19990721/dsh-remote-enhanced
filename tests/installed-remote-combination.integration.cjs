@@ -25,6 +25,7 @@ function createPair(hostGateway, { capabilities = ['harness.remote.v3', 'harness
       undefined,
       options.harnessVersion ?? '0.2.2-rc.5',
     );
+    if (options.archivedSessionIds) bridge.readArchivedSessionIds = () => options.archivedSessionIds;
     bridge.terminal.enabled = () => options.terminalEnabled !== false;
     bridge.terminal.deviceId = options.clientDeviceId ?? 'client-a';
     bridge.terminal.owners = terminalOwners;
@@ -129,7 +130,9 @@ function createLoopbackHandler(allowedPorts) {
 
     const localTypertGateway = {
       invoke: async () => ({}),
-      dispatchRpc: async endpoint => ({ ok: true, value: { localEndpoint: endpoint } }),
+      dispatchRpc: async endpoint => endpoint === 'session/list'
+        ? { ok: true, value: { items: [{ sessionId: 's-local', updatedAt: 10, running: false, blank: false, agentAvailable: false, projections: { kind: 'cached', asOfSeq: 1, values: { title: 'Local Session' } } }] } }
+        : { ok: true, value: { localEndpoint: endpoint } },
       openWireStream: async () => ({ async *[Symbol.asyncIterator]() {} }),
       wireStream: { failure: error => ({ code: error?.code || 'internal', message: error?.message || 'failed', details: {} }) },
     };
@@ -194,6 +197,7 @@ function createLoopbackHandler(allowedPorts) {
     const terminalUuid = '01937c8b-7f4e-7b2a-9c3d-1234567890ab';
     const foreignTerminalUuid = '01937c8b-7f4e-7b2a-9c3d-ffffffffffff';
     const remoteSessionUuid = '550e8400-e29b-41d4-a716-446655440000';
+    const archivedSessionUuid = '550e8400-e29b-41d4-a716-446655440001';
     const terminalInputs = [];
     let currentPair;
     let activeGeneration = 0;
@@ -206,7 +210,15 @@ function createLoopbackHandler(allowedPorts) {
       failure: error => ({ code: error?.code || 'internal', message: error?.message || 'failed', details: {} }),
       async dispatch(endpoint, payload) {
         if (endpoint === 'session/list') {
-          return { ok: true, value: { items: [{ sessionId: remoteSessionUuid, projections: { values: { title: 'Remote Session' } }, updatedAt: 20, running: false }] } };
+          return {
+            ok: true,
+            value: {
+              items: [
+                { sessionId: remoteSessionUuid, projections: { kind: 'cached', asOfSeq: 5, values: { title: 'Remote Session' } }, updatedAt: 20, running: false, blank: false, agentAvailable: false },
+                { sessionId: archivedSessionUuid, projections: { kind: 'cached', asOfSeq: 3, values: { title: 'Archived Remote Session' } }, updatedAt: 10, running: false, blank: false, agentAvailable: false },
+              ],
+            },
+          };
         }
         if (endpoint === 'workspaceFiles/list') {
           return { ok: true, value: { path: payload.args.path || '.', entries: [{ name: 'README.md', type: 'file', size: remoteFileBytes.length }], truncated: false } };
@@ -248,8 +260,8 @@ function createLoopbackHandler(allowedPorts) {
               yield {
                 type: 'baseline',
                 value: {
-                  items: [{ workspaceId: 'w-remote', path: '/remote', title: 'Remote WS', sessionIds: [remoteSessionUuid], updatedAt: 20 }],
-                  archivedSessionIds: [],
+                  items: [{ workspaceId: 'w-remote', path: '/remote', title: 'Remote WS', sessionIds: [remoteSessionUuid, archivedSessionUuid], updatedAt: 20 }],
+                  archivedSessionIds: [archivedSessionUuid],
                   pinnedSessionIds: [],
                 },
               };
@@ -295,7 +307,7 @@ function createLoopbackHandler(allowedPorts) {
 
     const terminalOwners = new Map([[`${remoteSessionUuid}/${foreignTerminalUuid}`, 'other-client']]);
     const loopback = createLoopbackHandler([allowedPort]);
-    const makePair = createPair(hostGateway, { loopback, terminalOwners });
+    const makePair = createPair(hostGateway, { loopback, terminalOwners, archivedSessionIds: [archivedSessionUuid] });
 
     // Attach our in-memory transport directly onto the real ClientModeRuntime instance
     // (using its real remoteTypertGateway and real gatewaySwitch without network I/O)
@@ -338,6 +350,12 @@ function createLoopbackHandler(allowedPorts) {
 
       // 3. Resources: workspaceFiles/readBytes + checkSessionResources (dir, file, allowed & denied loopback preview)
       const gateway = new FederatedGateway({ ...federation, baseHost: 'local' });
+      const listed = await gateway.call('session/list', { args: { _request: {} } }, peer.signal, peer);
+      assert.equal(listed.ok, true);
+      const archivedId = gateway.identities.encode('host-remote', 'session', archivedSessionUuid);
+      const archivedRow = listed.value.items.find(row => row.sessionId === archivedId);
+      assert.ok(archivedRow, 'archived remote row must remain listed');
+      assert.deepEqual(archivedRow.projections, { kind: 'cached', asOfSeq: 3, values: { title: 'Archived Remote Session' } }, 'ds-harness-remote stripped archived row must be normalized to native kind: cached');
       const encodedSession = gateway.identities.encode('host-remote', 'session', remoteSessionUuid);
       const readRes = await gateway.call('workspaceFiles/readBytes', { args: { workspaceFileScopeId: encodedSession, path: 'README.md' } }, peer.signal, peer);
       assert.equal(readRes.ok, true);

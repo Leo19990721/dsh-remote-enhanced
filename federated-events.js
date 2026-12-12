@@ -1,15 +1,29 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { StreamQueue, pause } from './federated-streams.js';
 
 // One native Client generation, separate upstream correlations for each Host.
 // Replies remain on the caller's owner Peer and original open upstream carrier.
 export class FederatedEvents {
   constructor(gateway) { this.gateway = gateway; this.clients = new Map(); }
-  emit(frame) { for (const client of this.clients.values()) if (!client.active.aborted) client.queue.push(frame); }
+  publishCatalog(hostId, summaries) {
+    const currentIds = new Set(summaries.map(summary => summary.sessionId));
+    for (const client of this.clients.values()) {
+      if (client.active.aborted) continue;
+      let published = client.publishedCatalogs.get(hostId);
+      if (!published) client.publishedCatalogs.set(hostId, published = new Map());
+      for (const id of published.keys()) if (!currentIds.has(id)) published.delete(id);
+      for (const summary of summaries) {
+        if (isDeepStrictEqual(published.get(summary.sessionId), summary)) continue;
+        published.set(summary.sessionId, summary);
+        client.queue.push({ type: 'emit', event: 'api-session/added', args: [summary] });
+      }
+    }
+  }
   async *open(signal, peer) {
     const clientId = randomUUID(), queue = new StreamQueue(), stop = new AbortController();
     const active = AbortSignal.any([signal, peer.signal, stop.signal]);
-    const client = { peer, pending: new Map(), readyHosts: new Set(), active, queue };
+    const client = { peer, pending: new Map(), readyHosts: new Set(), publishedCatalogs: new Map(), active, queue };
     this.clients.set(clientId, client);
     const tasks = [];
     const pump = host => (async () => {
@@ -37,7 +51,7 @@ export class FederatedEvents {
             const eventId = JSON.stringify([host.hostId, upstreamId, frame.eventId]);
             client.pending.delete(eventId); queue.push({ ...frame, eventId });
           } else if (frame.type === 'emit') {
-            const mapped = this.notification(host.hostId, frame);
+            const mapped = this.notification(host.hostId, frame, client);
             if (mapped) queue.push(mapped);
           }
         }
@@ -73,12 +87,26 @@ export class FederatedEvents {
       }
     } finally { stop.abort(); queue.end(); this.clients.delete(clientId); await discovery; await Promise.allSettled(tasks); }
   }
-  notification(hostId, frame) {
+  notification(hostId, frame, client) {
     if (['llm/adapters-updated', 'llm/models-updated', 'settings/document-updated', 'credentials/record-updated', 'credentials/reference-updated'].includes(frame.event)) for (const listener of this.gateway.statusListeners) listener({ hostId, online: true, catalogChanged: true });
-    if (frame.event === 'api-session/added') return { ...frame, args: [this.gateway.summary(hostId, frame.args[0])] };
-    if (frame.event === 'api-session/status') this.gateway.recordCatalogStatus(hostId, ...frame.args);
-    if (frame.event === 'api-session/removed') this.gateway.removeCatalogStatus(hostId, frame.args[0]);
-    if (frame.event.startsWith('api-session/')) return { ...frame, args: [this.gateway.identities.encode(hostId, 'session', frame.args[0]), ...frame.args.slice(1)] };
+    if (frame.event === 'api-session/added') {
+      const summary = this.gateway.summary(hostId, frame.args[0]);
+      if (hostId !== 'local' && client) {
+        let published = client.publishedCatalogs.get(hostId);
+        if (!published) client.publishedCatalogs.set(hostId, published = new Map());
+        published.set(summary.sessionId, summary);
+      }
+      return { ...frame, args: [summary] };
+    }
+    if (frame.event.startsWith('api-session/')) {
+      const sessionId = this.gateway.identities.encode(hostId, 'session', frame.args[0]);
+      if (frame.event === 'api-session/status') this.gateway.recordCatalogStatus(hostId, ...frame.args);
+      else if (frame.event === 'api-session/removed') this.gateway.removeCatalogStatus(hostId, frame.args[0]);
+      if (hostId !== 'local' && client && ['api-session/status', 'api-session/activity', 'api-session/removed'].includes(frame.event)) {
+        client.publishedCatalogs.get(hostId)?.delete(sessionId);
+      }
+      return { ...frame, args: [sessionId, ...frame.args.slice(1)] };
+    }
     return hostId === this.gateway.baseHost ? frame : undefined;
   }
   async answer(payload, signal, peer) {
