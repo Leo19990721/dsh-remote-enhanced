@@ -19,6 +19,7 @@ export class FederatedGateway {
     this.statuses = new Map(); this.statusListeners = new Set();
     this.catalogs = new Map(); this.catalogInflight = undefined; this.catalogReads = new Map(); this.catalogErrors = new Map();
     this.catalogStatus = new Map(); this.catalogStatusSeq = 0;
+    this.freshCatalogs = new Set();
   }
   owner(peer) { if (peer?.principal?.kind !== 'owner') throw new Error('OWNER_REQUIRED'); peer.signal?.throwIfAborted(); }
   input(endpoint, payload) {
@@ -36,6 +37,7 @@ export class FederatedGateway {
   status(hostId, online) {
     if (this.statuses.get(hostId) === online) return;
     if (!online) {
+      this.freshCatalogs.delete(hostId);
       this.resetCatalogStatus(hostId);
       this.catalogReads.delete(hostId);
     }
@@ -90,6 +92,7 @@ export class FederatedGateway {
           if (!updates.size) this.catalogStatus.delete(hostId);
         }
         this.catalogs.set(hostId, result.value.items); this.catalogErrors.delete(hostId);
+        if (this.statuses.get(hostId) === true) this.freshCatalogs.add(hostId);
         this.events.publishCatalog(hostId, result.value.items.map(row => this.catalogSummary(hostId, row)));
         return true;
       } catch (error) {

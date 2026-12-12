@@ -15,9 +15,9 @@ function reasonOf(error) {
   if (status === 429 || code === 'RATE_LIMITED') return 'rateLimited';
   if ([502, 503, 504].includes(status) || ['SERVICE_UNAVAILABLE', 'SERVER_UNAVAILABLE'].includes(code)) return 'serviceUnavailable';
   if (['HOST_OFFLINE', 'DEVICE_OFFLINE', 'TARGET_OFFLINE'].includes(code)) return 'hostOffline';
-  if (status === 401 || status === 403 || /^(?:AUTHORIZATION_REVOKED|AUTHORIZATION_REQUIRED|AUTH_REQUIRED|NOT_AUTHENTICATED|LOGIN_REQUIRED|UNAUTHORIZED|FORBIDDEN|HOST_UNAUTHORIZED|GATEWAY\/FORBIDDEN)$/.test(code)) return 'authorizationRequired';
-  if (/^(?:CONNECT_TIMEOUT|HEALTH_TIMEOUT|TIMEOUT|TIMED_OUT|RTC_CONNECT_TIMEOUT|GATEWAY\/TIMEOUT)$/.test(code) || error?.name === 'TimeoutError') return 'connectionTimeout';
-  if (['GATEWAY/CANCELLED', 'CONNECTION_CLOSED', 'TRANSPORT_CLOSED', 'CONNECTION_NOT_FOUND', 'STREAM_ENDED'].includes(code)) return 'connectionInterrupted';
+  if (status === 401 || status === 403 || /^(?:AUTHORIZATION_REVOKED|AUTHORIZATION_REQUIRED|AUTH_REQUIRED|AUTH_INVALID|NOT_AUTHENTICATED|LOGIN_REQUIRED|UNAUTHORIZED|FORBIDDEN|HOST_UNAUTHORIZED|MEMBERSHIP_REQUIRED|DEVICE_REVOKED|PEER_IDENTITY_MISMATCH|GATEWAY\/FORBIDDEN)$/.test(code)) return 'authorizationRequired';
+  if (/^(?:CONNECT_TIMEOUT|HEALTH_TIMEOUT|RPC_TIMEOUT|TIMEOUT|TIMED_OUT|RTC_CONNECT_TIMEOUT|GATEWAY\/TIMEOUT)$/.test(code) || error?.name === 'TimeoutError') return 'connectionTimeout';
+  if (['GATEWAY/CANCELLED', 'CLIENT_CLOSED', 'CONNECTION_CLOSED', 'TRANSPORT_CLOSED', 'CONNECTION_NOT_FOUND', 'CONNECTION_REPLACED', 'STREAM_ENDED'].includes(code)) return 'connectionInterrupted';
   if (['CONNECTION_FAILED', 'TRANSPORT_FAILED', 'CONNECT_FAILED', 'REMOTE_DISCOVERY_FAILED'].includes(code)) return 'connectionFailed';
 }
 export function connectionIssue(error) {

@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -14,5 +14,8 @@ export async function remoteProfile(t, { version = '0.6.5' } = {}) {
     name: 'ds-harness-remote', version, exports: { '.': './index.cjs', './package.json': './package.json' },
   }));
   await writeFile(join(remote, 'index.cjs'), "throw new Error('Synthetic Remote runtime must never be loaded.');\n");
+  const enhanced = join(directory, 'node_modules', '@local', 'dsh-remote-enhanced');
+  await mkdir(enhanced, { recursive: true });
+  await writeFile(join(enhanced, 'package.json'), await readFile(new URL('../../package.json', import.meta.url)));
   return directory;
 }

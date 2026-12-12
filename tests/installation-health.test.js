@@ -3,8 +3,11 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { remoteProfile } from './helpers/remote-profile.js';
-import { installationHealth, assertInstallation, selfCheck } from '../federated-health.js';
-import { apply } from '../native-host.js';
+import * as health from '../federated-health.js';
+import { apply, RUNTIME_VERSION } from '../native-host.js';
+const installationHealth = ctx => health.installationHealth(ctx, RUNTIME_VERSION);
+const assertInstallation = ctx => health.assertInstallation(ctx, RUNTIME_VERSION);
+const selfCheck = (ctx, federation, args, signal) => health.selfCheck(ctx, federation, args, signal, RUNTIME_VERSION);
 import manifest from '../package.json' with { type: 'json' };
 
 async function context(t, { remoteVersion = '0.6.5', dshVersion, peerRemoteVersion = '0.6.5', peerDshVersion = '0.2.2-rc.5' } = {}) {

@@ -1,5 +1,5 @@
 #requires -Version 7.0
-param([string]$NodePath, [string]$PnpmPath)
+param([string]$NodePath, [string]$PnpmPath, [string]$OutFile)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $node = if ($NodePath) { (Resolve-Path -LiteralPath $NodePath).Path } else { (Get-Command node -ErrorAction Stop).Source }
@@ -29,7 +29,7 @@ Invoke-Node -NodeArgs @('-e', "if (Number(process.versions.node.split('.')[0]) <
 Invoke-Node -NodeArgs @('--test', 'tests/*.test.js')
 $manifest = Get-Content -LiteralPath (Join-Path $root 'package.json') -Raw | ConvertFrom-Json
 $stem = $manifest.name -replace '^@[^/]+/', ''
-$tarball = Join-Path $root ".local-install/$stem-$($manifest.version).tgz"
+$tarball = if ($OutFile) { [System.IO.Path]::GetFullPath($OutFile, $root) } else { Join-Path $root ".local-install/$stem-$($manifest.version).tgz" }
 $packArgs = @('--dir', $root, '--config.ignore-pnpmfile=true', '--config.ignore-scripts=true', 'pack', '--out', $tarball)
 if ($PnpmPath) {
   $pnpm = (Resolve-Path -LiteralPath $PnpmPath).Path
@@ -74,6 +74,7 @@ for (let offset = 0; offset + 512 <= archive.length;) {
 const manifest = JSON.parse(files.get('package.json'));
 assert.equal(manifest.name, '@local/dsh-remote-enhanced');
 assert.equal(manifest.version, process.argv[2]);
+assert.equal(/^export const RUNTIME_VERSION = '([^']+)';$/m.exec(files.get('native-host.js'))?.[1], manifest.version, 'Host runtime stamp must match the package version; run the build first');
 assert.equal(manifest.private, true);
 assert.equal(manifest.license, 'MIT');
 assert.equal(Object.hasOwn(manifest.engines, 'dsh'), false);

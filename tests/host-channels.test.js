@@ -126,6 +126,73 @@ test('silent transport failure retires the stale carrier so the next read reconn
   } finally { await first?.release(); await replacement?.release(); await channels.dispose(); }
 });
 
+test('silent loss evicts the native cached carrier instead of borrowing it again', { timeout: 1500 }, async () => {
+  let cached, dials = 0, closed = 0;
+  const closedLease = Promise.withResolvers(), verified = Promise.withResolvers();
+  const runtime = {
+    async withToolRemote(_, signal, operation) {
+      cached ??= { generation: ++dials, features: { remoteGateway: true }, client: {
+        rpc: async (_, __, active) => {
+          if (dials > 1) { verified.resolve(); return { capabilities: ['harness.remote.v3'] }; }
+          await new Promise((_, reject) => active.addEventListener('abort', () => reject(Object.assign(new Error('cancelled'), { code: 'CANCELLED' })), { once: true }));
+        },
+        async close() { closed++; cached = undefined; },
+      } };
+      try { await operation(cached, signal); } finally { closedLease.resolve(); }
+    },
+    remoteTypertGateway: remote => ({
+      async dispatch() { return { ok: true, value: remote.generation }; },
+      async *open(_, __, signal) {
+        yield 'baseline';
+        await new Promise((_, reject) => signal.addEventListener('abort', () => reject(Object.assign(new Error('wrapped'), { code: 'RPC_ABORTED' })), { once: true }));
+      },
+    }),
+  };
+  const channels = new HostChannels(runtime, { healthIntervalMs: 5, healthTimeoutMs: 15 });
+  let first, replacement;
+  try {
+    first = await channels.retain('pc');
+    const initialState = channels.diagnostics().entries[0].state;
+    const stream = first.open('workspace/follow', {})[Symbol.asyncIterator]();
+    assert.equal((await stream.next()).value, 'baseline');
+    await assert.rejects(stream.next(), { code: 'HEALTH_TIMEOUT' });
+    await closedLease.promise;
+    replacement = await channels.retain('pc');
+    assert.equal((await replacement.call('session/modelCatalog', {})).value, 2);
+    assert.equal(closed, 1);
+    assert.equal(initialState, 'unverified');
+    await verified.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(channels.diagnostics().entries[0].state, 'connected');
+    assert.equal(channels.diagnostics().failures.length, 0);
+  } finally { await first?.release(); await replacement?.release(); await channels.dispose(); }
+});
+
+test('a failing health check does not close the native foreground connection', { timeout: 1500 }, async () => {
+  let closed = 0;
+  const finished = Promise.withResolvers();
+  const runtime = {
+    status: () => ({ connectedTargetDeviceId: 'pc' }),
+    async withToolRemote(_, signal, operation) {
+      try {
+        return await operation({ features: { remoteGateway: true }, client: {
+          rpc: async (_, __, active) => new Promise((__, reject) => active.addEventListener('abort', () => reject(active.reason), { once: true })),
+          async close() { closed++; },
+        } }, signal);
+      } finally { finished.resolve(); }
+    },
+    remoteTypertGateway: () => ({}),
+  };
+  const channels = new HostChannels(runtime, { healthIntervalMs: 5, healthTimeoutMs: 15 });
+  let lease;
+  try {
+    lease = await channels.retain('pc');
+    await finished.promise;
+    assert.equal(closed, 0);
+    assert.equal(channels.diagnostics().failures[0].issue.reason, 'connectionTimeout');
+  } finally { await lease?.release(); await channels.dispose(); }
+});
+
 test('a live borrowed channel still checks authorization before each operation', async () => {
   const { channels, runtime, calls } = fixture(); let revoked = false, queries = 0;
   runtime.assertHostAuthorizationForDeviceDiscovery = () => { if (revoked) throw Object.assign(new Error('revoked'), { code: 'AUTHORIZATION_REVOKED' }); };

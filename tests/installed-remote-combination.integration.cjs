@@ -43,19 +43,17 @@ function createPair(hostGateway, { capabilities = ['harness.remote.v3', 'harness
       },
       onEvent(fn) { eventListeners.add(fn); return () => eventListeners.delete(fn); },
       onClose(fn) { closeListeners.add(fn); return () => closeListeners.delete(fn); },
-      getStats() { return { mode: closed ? 'Disconnected' : 'LAN' }; },
+      async close() { disconnect(); },
+      getStats() { return { mode: closed ? 'Disconnected' : 'LAN', connected: !closed }; },
     };
 
-    return {
-      bridge,
-      rpcClient,
-      disconnect(error = Object.assign(new Error('peer link lost'), { code: 'TRANSPORT_CLOSED' })) {
-        if (closed) return;
-        closed = true;
-        bridge.closeAll();
-        for (const fn of [...closeListeners]) fn(error);
-      },
-    };
+    function disconnect(error = Object.assign(new Error('peer link lost'), { code: 'TRANSPORT_CLOSED' })) {
+      if (closed) return;
+      closed = true;
+      bridge.closeAll();
+      for (const fn of [...closeListeners]) fn(error);
+    }
+    return { bridge, rpcClient, disconnect };
   };
 }
 
@@ -101,7 +99,8 @@ function createLoopbackHandler(allowedPorts) {
   const candidateDir = process.env.DSH_CANDIDATE_DIR || join(__dirname, '..');
   const loadCandidate = name => import(pathToFileURL(join(candidateDir, name)).href);
 
-  const { apply, inject } = await loadCandidate('native-host.js');
+  const { apply, inject, RUNTIME_VERSION } = await loadCandidate('native-host.js');
+  const { HostChannels } = await loadCandidate('host-channels.js');
   const { assertInstallation, selfCheck } = await loadCandidate('federated-health.js');
   const { createFederatedRuntime } = await loadCandidate('federated-runtime.js');
   const { FederatedGateway } = await loadCandidate('federated-gateway.js');
@@ -184,7 +183,14 @@ function createLoopbackHandler(allowedPorts) {
     });
 
     assert.equal(remoteClient(strictCtx), realClientRuntime);
-    const health = await assertInstallation(strictCtx);
+    const health = await assertInstallation(strictCtx, RUNTIME_VERSION);
+    assert.equal(health.runtimeVersion, RUNTIME_VERSION);
+    // A release candidate is not installed in the live profile. Verify the two
+    // versions independently; the comparison itself must diagnose any drift.
+    const installed = join(profileDir, 'node_modules', '@local', 'dsh-remote-enhanced', 'package.json');
+    const profileVersion = require('node:fs').existsSync(installed) ? require(installed).version : null;
+    assert.equal(health.installedVersion, profileVersion);
+    assert.equal(health.versionStatus, !profileVersion ? 'unknown' : profileVersion === RUNTIME_VERSION ? 'match' : 'mismatch');
     assert.notEqual(health.state, 'fail');
     assert.deepEqual(health.checks.find(c => c.id === 'remoteVersion'), { id: 'remoteVersion', state: 'pass', actual: remotePkg.version });
     assert.deepEqual(health.checks.find(c => c.id === 'carrier'), { id: 'carrier', state: 'pass' });
@@ -312,6 +318,43 @@ function createLoopbackHandler(allowedPorts) {
     // Attach our in-memory transport directly onto the real ClientModeRuntime instance
     // (using its real remoteTypertGateway and real gatewaySwitch without network I/O)
     realClientRuntime.devices = async () => [{ deviceId: 'host-remote', name: 'Office-PC', online: true, clientVersion: remotePkg.version, harnessVersion: '0.2.2-rc.5' }];
+    // Keep 0.6.10's actual native pool, replacing only its dial with synthetic I/O.
+    let poolDials = 0;
+    const nativeConnect = realClientRuntime.connection.connect;
+    realClientRuntime.ensureIdentity = async () => {};
+    realClientRuntime.connection.connect = async hostId => {
+      assert.equal(hostId, 'host-remote');
+      const pair = await makePair(remote), dial = ++poolDials;
+      const rpc = pair.rpcClient.rpc;
+      pair.rpcClient.rpc = async (method, payload, signal) => {
+        if (dial === 1 && method === 'harness.transport.describe') {
+          await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+        }
+        return rpc(method, payload, signal);
+      };
+      return { client: pair.rpcClient, target: { deviceId: hostId }, features: { remoteGateway: true, sessionFormat: 3 } };
+    };
+    const healthPool = new HostChannels(realClientRuntime, { healthIntervalMs: 10, healthTimeoutMs: 30 });
+    const keepAlive = setTimeout(() => {}, 1500);
+    let oldLease, freshLease;
+    try {
+      const until = AbortSignal.timeout(1000);
+      oldLease = await healthPool.retain('host-remote', until);
+      await assert.rejects(oldLease.query(async (_, active) => {
+        await new Promise((_, reject) => active.addEventListener('abort', () => reject(active.reason), { once: true }));
+      }, until), { code: 'HEALTH_TIMEOUT' });
+      freshLease = await healthPool.retain('host-remote', until);
+      const features = await freshLease.query((live, signal) => live.client.rpc('harness.transport.describe', {}, signal), until);
+      assert.ok(features.capabilities.includes('harness.remote.v3'));
+      assert.equal(poolDials, 2, 'Remote 0.6.10 must dial instead of returning the stale pooled carrier');
+      assert.equal(realClientRuntime.gatewaySwitch.status().mode, 'local');
+      console.log('PASS native Remote 0.6.10 pool: silent stale carrier evicted and fresh RPC roundtrip succeeds');
+    } finally {
+      clearTimeout(keepAlive);
+      await oldLease?.release(); await freshLease?.release(); await healthPool.dispose();
+      await realClientRuntime.closeAllPooledConnections();
+      realClientRuntime.connection.connect = nativeConnect;
+    }
     realClientRuntime.withToolRemote = async (hostId, signal, query) => {
       assert.equal(hostId, 'host-remote');
       activeGeneration++;
@@ -342,7 +385,7 @@ function createLoopbackHandler(allowedPorts) {
       assert.equal(snapshot.computers[1].sessions[0].title, 'Remote Session');
       assert.equal(realClientRuntime.gatewaySwitch.status().mode, 'local');
 
-      const checked = await selfCheck(strictCtx, federation, { hostId: 'host-remote' }, peer.signal);
+      const checked = await selfCheck(strictCtx, federation, { hostId: 'host-remote' }, peer.signal, RUNTIME_VERSION);
       assert.equal(checked.hosts[0].checks.find(c => c.id === 'connection').state, 'pass');
       assert.equal(checked.hosts[0].checks.find(c => c.id === 'carrier').state, 'pass');
       assert.equal(checked.hosts[0].checks.find(c => c.id === 'terminal').state, 'pass');

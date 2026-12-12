@@ -6,7 +6,9 @@ const { createRequire } = require('node:module');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { pathToFileURL } = require('node:url');
-const manifest = require('../package.json');
+const candidateDir = process.env.DSH_CANDIDATE_DIR || join(__dirname, '..');
+const manifest = require(join(candidateDir, 'package.json'));
+const loadCandidate = name => import(pathToFileURL(join(candidateDir, name)).href);
 
 (async () => {
   assert.ok(process.env.DSH_INSTALL_DIR, 'DSH_INSTALL_DIR must point to the target CLI package');
@@ -27,7 +29,11 @@ const manifest = require('../package.json');
     const remote = join(dir, 'node_modules', 'ds-harness-remote');
     await mkdir(remote, { recursive: true });
     await writeFile(join(remote, 'package.json'), JSON.stringify({ name: 'ds-harness-remote', version: '0.6.10' }));
-    const { assertInstallation, selfCheck } = await import('../federated-health.js');
+    const { assertInstallation, selfCheck } = await loadCandidate('federated-health.js');
+    const { RUNTIME_VERSION } = await loadCandidate('native-host.js');
+    const enhanced = join(dir, 'node_modules', '@local', 'dsh-remote-enhanced');
+    await mkdir(enhanced, { recursive: true });
+    await writeFile(join(enhanced, 'package.json'), JSON.stringify(manifest));
     let peerVersion = installed;
     const runtime = {
       gatewaySwitch: { local() {} }, withToolRemote() {}, remoteTypertGateway() {},
@@ -37,7 +43,8 @@ const manifest = require('../package.json');
       get: name => name === 'profileContext' ? { dir, installAnchor } : name === 'dsHarnessRemoteClient' ? runtime : undefined,
       dsHarnessRemoteClient: runtime,
     };
-    const health = await assertInstallation(ctx);
+    const health = await assertInstallation(ctx, RUNTIME_VERSION);
+    assert.equal(health.versionStatus, 'match');
     assert.deepEqual(health.checks.find(row => row.id === 'dshVersion'), {
       id: 'dshVersion', state: 'pass', actual: installed,
     });
@@ -47,7 +54,7 @@ const manifest = require('../package.json');
     for (const version of comparisons) {
       assert.equal(boot.evaluatePluginCompatibility(manifest, {}, version), undefined, version);
       peerVersion = version;
-      const result = await selfCheck(ctx, {}, {}, new AbortController().signal);
+      const result = await selfCheck(ctx, {}, {}, new AbortController().signal, RUNTIME_VERSION);
       assert.deepEqual(result.local, health);
       assert.deepEqual(result.hosts[0].checks.find(row => row.id === 'remoteVersion'), {
         id: 'remoteVersion', state: 'pass', actual: '0.6.10',

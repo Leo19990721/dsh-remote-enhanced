@@ -4,7 +4,7 @@ import { connectionIssue, hostConnectionError, retryableHostError } from '../fed
 import { FederatedGateway } from '../federated-gateway.js';
 
 test('connection failures return fixed Host-specific guidance without upstream details', () => {
-  for (const [code, reason, retryable] of [['RATE_LIMITED', 'rateLimited', true], ['CONNECTION_FAILED', 'connectionFailed', true], ['HOST_OFFLINE', 'hostOffline', true], ['CONNECT_TIMEOUT', 'connectionTimeout', true], ['AUTHORIZATION_REVOKED', 'authorizationRequired', false], ['gateway/forbidden', 'authorizationRequired', false], ['gateway/cancelled', 'connectionInterrupted', true]]) {
+  for (const [code, reason, retryable] of [['RATE_LIMITED', 'rateLimited', true], ['CONNECTION_FAILED', 'connectionFailed', true], ['HOST_OFFLINE', 'hostOffline', true], ['CONNECT_TIMEOUT', 'connectionTimeout', true], ['RPC_TIMEOUT', 'connectionTimeout', true], ['CLIENT_CLOSED', 'connectionInterrupted', true], ['CONNECTION_REPLACED', 'connectionInterrupted', true], ['MEMBERSHIP_REQUIRED', 'authorizationRequired', false], ['PEER_IDENTITY_MISMATCH', 'authorizationRequired', false], ['AUTHORIZATION_REVOKED', 'authorizationRequired', false], ['gateway/forbidden', 'authorizationRequired', false], ['gateway/cancelled', 'connectionInterrupted', true]]) {
     const error = Object.assign(new Error('SECRET upstream token /user/private'), { code, details: { secret: 'SECRET' } });
     const issue = connectionIssue(error);
     assert.equal(issue.reason, reason); assert.equal(issue.retryable, retryable);

@@ -1,12 +1,23 @@
 import { createRequire } from 'node:module';
-import { readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import semver from 'semver';
 import { connectionIssue } from './federated-connection.js';
 import { remoteClient } from './remote-adapter.js';
 
-const manifest = JSON.parse(readFileSync(fileURLToPath(new URL('./package.json', import.meta.url)), 'utf8'));
+const ENHANCED_PACKAGE = '@local/dsh-remote-enhanced';
+const REMOTE_PACKAGE = 'ds-harness-remote';
+async function installedVersion(profileDir, name) {
+  if (!profileDir) return;
+  try {
+    // The selected profile's top-level package link is read afresh, not the
+    // running module's directory or Node's cached resolution/JSON exports.
+    const manifest = JSON.parse(await readFile(join(profileDir, 'node_modules', name, 'package.json'), 'utf8'));
+    if (manifest.name === name) return manifest.version;
+  } catch { /* Missing or unreadable package metadata is unknown. */ }
+}
+const enhancedVersion = value => typeof value === 'string' && value.length <= 80 && semver.valid(value) ? value : null;
 const row = (id, state, facts = {}) => ({ id, state, ...facts });
 // Versions are diagnostic metadata. The required carrier interfaces determine compatibility.
 function versionMetadata(id, value) {
@@ -16,7 +27,7 @@ function versionMetadata(id, value) {
 }
 const stateOf = checks => checks.some(check => check.state === 'fail') ? 'fail' : checks.some(check => check.state !== 'pass') ? 'warn' : 'pass';
 
-export async function installationHealth(ctx) {
+export async function installationHealth(ctx, running) {
   const profile = ctx.get('profileContext'), checks = [];
   let dshVersion;
   if (profile?.installAnchor) {
@@ -27,20 +38,17 @@ export async function installationHealth(ctx) {
     } catch { /* The missing version is reported as unknown. */ }
   }
   checks.push(versionMetadata('dshVersion', dshVersion));
-  let remoteVersion;
-  if (profile?.dir) {
-    try {
-      const require = createRequire(join(profile.dir, 'package.json'));
-      remoteVersion = require('ds-harness-remote/package.json').version;
-    } catch { /* Do not load Remote code to read its manifest. */ }
-  }
+  const [remoteVersion, installed] = await Promise.all([installedVersion(profile?.dir, REMOTE_PACKAGE), installedVersion(profile?.dir, ENHANCED_PACKAGE)]);
   checks.push(versionMetadata('remoteVersion', remoteVersion));
   const runtime = remoteClient(ctx);
   checks.push(row('carrier', ['withToolRemote', 'remoteTypertGateway'].every(key => typeof runtime?.[key] === 'function') && typeof runtime?.gatewaySwitch?.local === 'function' ? 'pass' : 'fail'));
-  return { version: manifest.version, state: stateOf(checks), checks };
+  const runtimeVersion = enhancedVersion(running), installedVersionValue = enhancedVersion(installed);
+  const versionStatus = !runtimeVersion || !installedVersionValue ? 'unknown' : runtimeVersion === installedVersionValue ? 'match' : 'mismatch';
+  checks.push(row('enhancedVersion', versionStatus === 'match' ? 'pass' : versionStatus === 'mismatch' ? 'warn' : 'unknown'));
+  return { version: runtimeVersion, runtimeVersion, installedVersion: installedVersionValue, versionStatus, state: stateOf(checks), checks };
 }
-export async function assertInstallation(ctx) {
-  const health = await installationHealth(ctx);
+export async function assertInstallation(ctx, running) {
+  const health = await installationHealth(ctx, running);
   if (health.state === 'fail') throw Object.assign(new Error('Remote Enhanced 需要原版 Remote 提供的原生 Harness 连接接口。请在插件管理器检查原版 Remote 是否已启用后重试。'), { code: 'session-hosts/incompatible', details: { checks: health.checks } });
   return health;
 }
@@ -55,9 +63,9 @@ function childScope(value, hostId) {
 }
 // Directory-only by default. A requested Host is probed once, through the same
 // encrypted pool used by its Sessions. No Session is created or turn started.
-export async function selfCheck(ctx, federation, args, signal) {
+export async function selfCheck(ctx, federation, args, signal, running) {
   signal.throwIfAborted();
-  const local = await installationHealth(ctx);
+  const local = await installationHealth(ctx, running);
   const hostId = args.hostId;
   if (hostId !== undefined && (typeof hostId !== 'string' || !hostId || hostId.length > 256)) throw new Error('HOST_REQUIRED');
   const sessionId = childScope(args.sessionId, hostId);
@@ -77,7 +85,8 @@ export async function selfCheck(ctx, federation, args, signal) {
     hosts.push(host);
     if (!hostId) { checks.push(row('connection', 'unknown')); continue; }
     if (!host.online) { checks.push(row('connection', 'fail', { issue: connectionIssue({ code: 'HOST_OFFLINE' }) })); continue; }
-    const active = AbortSignal.any([signal, AbortSignal.timeout(10000)]);
+    const deadline = AbortSignal.timeout(10000);
+    const active = AbortSignal.any([signal, deadline]);
     let channel;
     try {
       channel = await federation.channels.retain(device.deviceId, active);
@@ -95,7 +104,7 @@ export async function selfCheck(ctx, federation, args, signal) {
         } catch (error) { signal.throwIfAborted(); checks.push(row('childStop', 'unknown', { issue: connectionIssue(error) })); }
       } else checks.push(row('childStop', 'unknown'));
     } catch (error) {
-      signal.throwIfAborted(); checks.push(row('connection', 'fail', { issue: connectionIssue(error) }));
+      signal.throwIfAborted(); checks.push(row('connection', 'fail', { issue: connectionIssue(deadline.aborted ? deadline.reason : error) }));
     } finally { await channel?.release(); }
   }
   return { local, state: stateOf([...local.checks, ...hosts.flatMap(host => host.checks)]), discovery: { state: 'pass' }, hosts };

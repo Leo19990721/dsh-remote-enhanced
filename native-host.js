@@ -5,13 +5,15 @@ import { createFederatedRuntime } from './federated-runtime.js';
 import { registerFederatedRoute } from './federated-route.js';
 import { checkSessionResources } from './federated-resource-check.js';
 import { registerChildControl } from './federated-child-control.js';
-import { assertInstallation, selfCheck } from './federated-health.js';
+import { assertInstallation, installationHealth, selfCheck } from './federated-health.js';
 import { resolveRemoteQuotaPort } from './federated-quota.js';
 export const inject = ['connection', 'webServer', 'workspaceRegistry', 'sessionController', 'remoteAccess', REMOTE_CLIENT_SERVICE, 'tools', 'typert', 'fileUploads', 'commands', 'subagents'];
 export const RPC_CHANNEL = '/dsh-remote-workspaces';
+// Stamped by build-client.mjs. Keep this in the Host entry, not a cached dependency.
+export const RUNTIME_VERSION = '0.1.19';
 export async function apply(ctx, config = {}) {
   const remoteQuotaPort = resolveRemoteQuotaPort(config.remoteQuotaPort);
-  const installation = await assertInstallation(ctx);
+  await assertInstallation(ctx, RUNTIME_VERSION);
   registerChildControl(ctx);
   const federation = createFederatedRuntime(ctx);
   ctx.effect(() => () => federation.dispose(), 'remote-workspaces: independent Host connections');
@@ -26,8 +28,8 @@ export async function apply(ctx, config = {}) {
   ctx.effect(() => () => lifetime.abort(), 'remote-workspaces: lifetime');
   async function operate(action, args, signal, peer = ctx.connection.browserPeer) {
     signal = AbortSignal.any([signal, ...peer?.signal ? [peer.signal] : [], lifetime.signal, AbortSignal.timeout(120000)]);
-    if (action === 'selfCheck') return selfCheck(ctx, federation, args, signal);
-    if (action === 'diagnostics') return { installation, ...federation.diagnostics(), filePreviewTargetCount: config.filePreviewTargets?.length || 0, views: views(), previewFailures: [...previewFailures] };
+    if (action === 'selfCheck') return selfCheck(ctx, federation, args, signal, RUNTIME_VERSION);
+    if (action === 'diagnostics') return { installation: await installationHealth(ctx, RUNTIME_VERSION), ...federation.diagnostics(), filePreviewTargetCount: config.filePreviewTargets?.length || 0, views: views(), previewFailures: [...previewFailures] };
     if (action === 'resourceCheck') return checkSessionResources(resources, args, signal, peer);
     return catalog.run(action, args, signal);
   }

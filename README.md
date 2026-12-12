@@ -2,7 +2,7 @@
 
 在 DSH 原生工作区列表中并列显示本机和已授权远端电脑的文件夹。打开会话后，请求始终交给会话所属的 Host（运行该会话的电脑），保留各自的草稿和运行状态。切换会话沿用原生界面，不切换 Remote 全局目标、不整页刷新。
 
-当前版本为 **0.1.18**，包名为 `@local/dsh-remote-enhanced`，`private: true`。增强包不声明 `engines.dsh`，对 `ds-harness-remote` 的 peer 要求为 `*`。自检只报告 DSH 和 Remote 的版本号，不按版本拦截；实际仍需启用原版 Remote，并具备所用功能要求的原生连接接口（`dsHarnessRemoteClient` 提供的原生 carrier 接口，不读取原版私有 `dist/` 内部文件）。原版 Remote 自身的兼容声明不变。升级 DSH 或 Remote 后，请先在自己的设备组合上验证。开发和测试使用 **Node.js 24 及以上、pnpm 11.28.5**。
+当前版本为 **0.1.19**，包名为 `@local/dsh-remote-enhanced`，`private: true`。增强包不声明 `engines.dsh`，对 `ds-harness-remote` 的 peer 要求为 `*`。自检只报告 DSH 和 Remote 的版本号，不按版本拦截；实际仍需启用原版 Remote，并具备所用功能要求的原生连接接口（`dsHarnessRemoteClient` 提供的原生 carrier 接口，不读取原版私有 `dist/` 内部文件）。原版 Remote 自身的兼容声明不变。升级 DSH 或 Remote 后，请先在自己的设备组合上验证。开发和测试使用 **Node.js 24 及以上、pnpm 11.28.5**。
 
 ## 安装
 
@@ -33,7 +33,7 @@
 
 平时直接打开会话，无需手动自检。连不上时，按提示打开原版 Remote 的远程工作台：如果列表没有更新，点“刷新”；如果目标电脑在线，点它所在的一行重新尝试。增强包不修改原版 Remote 的工作台界面。已提交的消息和命令不会自动重发。
 
-排查时可以请助手运行 `remote_workspaces` 的只读自检：`selfCheck` 不带 `hostId` 时只读安装和设备目录；带 `hostId` 时仅检查该授权电脑；可选的已有 `sessionId` 只用于读取该会话可用的命令目录。`diagnostics` 提供连接状态及固定分类的处理建议。`resourceCheck` 只返回资源类型、大小、授权、状态和传输完成信息，不返回文件正文、网页正文或响应头。
+排查时可以请助手运行 `remote_workspaces` 的只读自检：`selfCheck` 不带 `hostId` 时只读安装和设备目录；带 `hostId` 时仅检查该授权电脑；可选的已有 `sessionId` 只用于读取该会话可用的命令目录。`selfCheck` 和 `diagnostics` 分开报告增强包 Host 入口的运行标记 `runtimeVersion` 和当前 profile 磁盘实装 `installedVersion`。`versionStatus: mismatch` 表示两者不一致，不承诺热更新了所有依赖，也不阻断载体；读不到则标为 `unknown`。本机 `remoteVersion` 是原版包的实装元数据，不证明其加载的代码版本。设备呈在线不代表传输可用；`unverified` 表示新租约尚未通过健康探测，`catalogCached: true` 只表示保留旧条目，不等于 `catalogReady`。`resourceCheck` 只返回资源类型、大小、授权、状态和传输完成信息，不返回文件正文、网页正文或响应头。
 
 ## 配置
 
@@ -61,7 +61,8 @@ filePreviewTargets:
 - **计划任务（schedule）不跨 Host。** 在哪台电脑创建和管理，就由哪台电脑的 DSH 调度；需要远端执行时，在目标 Host 上单独设置。
 - 单次完整远端文件读取上限为 **100 MiB**，图片预览上限为 **32 MiB**。超过限制时会提示错误，不返回截断文件。
 - 远端网页目前支持 `http://localhost`、`http://127.0.0.1` 和 `http://[::1]`，端口范围为 1024–65535，且必须通过 Remote 端口授权。Host 在线但服务未启动时，需要在那台电脑启动服务后重试。
-- 远端断线影响该 Host 的操作。重连后按原生恢复流程刷新；终端输入、提交请求和网页 WebSocket 消息不自动重放，避免重复执行。
+- 远端断线影响该 Host 的操作。后台连接健康探测确认载体失效时，释放这条连接，让原版连接池重新拨号；原版选中的前台连接由原版管理。重连后按原生恢复流程刷新；终端输入、提交请求和网页 WebSocket 消息不自动重放，避免重复执行。
+- 用 `remote_workspaces` 的 `selfCheck` 区分运行中的 Host 入口 `runtimeVersion` 和当前 profile 安装版本 `installedVersion`。`versionStatus` 为 `mismatch` 或 `unknown` 时需核对加载状态；版本一致也不能证明所有模块都已更新。`diagnostics` 中 `unverified` 尚未通过心跳，`catalogCached` 只有缓存，恢复要看实时 RPC、`eventReady` 和 `catalogReady`。
 - 关闭网页标签、会话视图或停用增强会释放本增强持有的连接。安装候选包后仍需在自己的设备、网络和真实业务工作区验证再正式使用。
 
 ## 升级

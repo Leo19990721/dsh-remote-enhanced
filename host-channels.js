@@ -10,7 +10,7 @@ export class HostChannels {
     this.lastFailures = new Map();
   }
   diagnostics() {
-    return { entries: [...this.entries.values()].map(entry => ({ hostId: entry.hostId, state: entry.stop.signal.aborted ? 'disconnected' : entry.gateway ? 'connected' : 'connecting', references: entry.references, ageMs: Date.now() - entry.createdAt, lastHealthAt: entry.lastHealthAt || null })), failures: [...this.lastFailures].map(([hostId, value]) => ({ hostId, at: value.at, code: typeof value.code === 'string' && /^[A-Za-z0-9_.:/-]{1,100}$/.test(value.code) ? value.code : 'CONNECT_FAILED', issue: connectionIssue(value) })) };
+    return { entries: [...this.entries.values()].map(entry => ({ hostId: entry.hostId, state: entry.stop.signal.aborted ? 'disconnected' : entry.lastHealthAt ? 'connected' : entry.gateway ? 'unverified' : 'connecting', references: entry.references, ageMs: Date.now() - entry.createdAt, lastHealthAt: entry.lastHealthAt || null })), failures: [...this.lastFailures].map(([hostId, value]) => ({ hostId, at: value.at, code: typeof value.code === 'string' && /^[A-Za-z0-9_.:/-]{1,100}$/.test(value.code) ? value.code : 'CONNECT_FAILED', issue: connectionIssue(value) })) };
   }
   async watchHealth(entry) {
     if (!entry.remote?.client?.rpc) return;
@@ -21,10 +21,24 @@ export class HostChannels {
       try {
         await waitFor(entry.remote.client.rpc('harness.transport.describe', {}, active), active);
         entry.lastHealthAt = Date.now();
+        this.lastFailures.delete(entry.hostId);
       } catch (error) {
         if (!entry.stop.signal.aborted) {
-          this.lastFailures.set(entry.hostId, { at: Date.now(), code: error?.code || (deadline.aborted ? 'HEALTH_TIMEOUT' : 'TRANSPORT_FAILED') });
-          entry.stop.abort(error); entry.hold.resolve();
+          const failure = deadline.aborted ? Object.assign(new Error('Remote health check timed out'), { code: 'HEALTH_TIMEOUT' }) : error;
+          this.lastFailures.set(entry.hostId, { at: Date.now(), code: failure?.code || 'TRANSPORT_FAILED' });
+          entry.stop.abort(failure);
+          // Releasing a tool lease alone leaves an apparently connected carrier
+          // in Remote's native pool. Close only this failed carrier, through its
+          // normal close path, so the upstream pool evicts it on onClose.
+          try {
+            // Native Remote owns its explicitly selected foreground connection.
+            // A deliberate CLIENT_CLOSED would suppress its automatic reconnect.
+            const foreground = this.runtime.status?.()?.connectedTargetDeviceId === entry.hostId;
+            if (!foreground && (deadline.aborted || ['RPC_TIMEOUT', 'CLIENT_CLOSED', 'TRANSPORT_CLOSED', 'CONNECTION_CLOSED', 'CONNECTION_REPLACED', 'CONNECTION_NOT_FOUND'].includes(error?.code))) {
+              void Promise.resolve(entry.remote.client.close?.()).catch(() => {});
+            }
+          } catch { /* The failed Enhanced lease must still be released. */ }
+          finally { entry.hold.resolve(); }
         }
         return;
       }
@@ -74,18 +88,21 @@ export class HostChannels {
         entry.gateway.deferStreamDisconnect = false;
         entry.signal = active;
         const disconnected = remote.client?.onClose?.(error => {
+          if (entry.stop.signal.aborted) return;
+          this.lastFailures.set(hostId, { at: Date.now(), code: error?.code || 'TRANSPORT_CLOSED' });
           entry.stop.abort(error || new Error('Remote Host disconnected')); hold.resolve();
         });
         const ended = () => { entry.stop.abort(active.reason || new Error('Remote authorization ended')); hold.resolve(); };
         active.addEventListener('abort', ended, { once: true });
         if (active.aborted) ended();
         clearTimeout(connectTimer);
-        this.lastFailures.delete(hostId);
         ready.resolve();
         const health = this.watchHealth(entry);
         try { await hold.promise; } finally { entry.stop.abort(); await health; active.removeEventListener('abort', ended); disconnected?.(); }
       })).catch(error => {
-        this.lastFailures.set(hostId, { at: Date.now(), code: error?.code || 'CONNECT_FAILED' });
+        // Remote can reject its held callback after our own abort. Do not count
+        // an ordinary release, or overwrite the health failure that caused it.
+        if (!entry.stop.signal.aborted) this.lastFailures.set(hostId, { at: Date.now(), code: error?.code || 'CONNECT_FAILED' });
         ready.reject(error); entry.stop.abort(error);
       }).finally(() => {
         clearTimeout(connectTimer);
@@ -138,13 +155,13 @@ export class HostChannels {
               iterator = source[Symbol.asyncIterator]();
               for (;;) {
                 const next = await iterator.next();
-                if (streamSignal.aborted) {
-                   if (!signal?.aborted && !operationSignal?.aborted && !stop.signal.aborted) throw entry.stop.signal.reason || new Error('Remote Host disconnected');
-                   return;
-                 }
-                 if (next.done) return;
+                streamSignal.throwIfAborted();
+                if (next.done) return;
                 yield next.value;
               }
+            } catch (error) {
+              if (!streamSignal.aborted) throw error;
+              if (!signal?.aborted && !operationSignal?.aborted && !stop.signal.aborted) throw streamSignal.reason || error;
             } finally {
               stop.abort();
               await iterator?.return?.();
