@@ -235,6 +235,7 @@ function createLoopbackHandler(allowedPorts) {
     let heldWriteEntered;
     let refuseNextWrite = false;
     const remoteFileBytes = Buffer.from('remote-binary-content-0123456789');
+    let historyTitle = 'First';
     const hostGateway = {
       supportsCarrier: true,
       failure: error => ({ code: error?.code || 'internal', message: error?.message || 'failed', details: {} }),
@@ -284,6 +285,11 @@ function createLoopbackHandler(allowedPorts) {
         return { ok: true, value: { ok: true } };
       },
       async open(endpoint, payload, signal, uplink) {
+        if (endpoint === 'session/follow') return (async function* () {
+          yield { type: 'snapshot', header: { id: remoteSessionUuid }, cursor: -1, records: [], hasMore: false, projections: { asOfSeq: -1, values: { title: historyTitle } }, assistantStream: { revision: 0 } };
+          yield { type: 'assistant-stream', frame: { revision: 1 } };
+          if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+        })();
         if (endpoint === 'workspace/follow') {
           return {
             async *[Symbol.asyncIterator]() {
@@ -342,13 +348,16 @@ function createLoopbackHandler(allowedPorts) {
     // Attach our in-memory transport directly onto the real ClientModeRuntime instance
     // (using its real remoteTypertGateway and real gatewaySwitch without network I/O)
     realClientRuntime.devices = async () => [{ deviceId: 'host-remote', name: 'Office-PC', online: true, clientVersion: remotePkg.version, harnessVersion: '0.2.2-rc.5' }];
-    // Keep 0.6.10's actual native pool, replacing only its dial with synthetic I/O.
-    let poolDials = 0;
+    // Keep Remote's actual native pool, replacing only its dial with synthetic I/O.
+    let poolDials = 0, dialFailure, pooledPair;
     const nativeConnect = realClientRuntime.connection.connect;
     realClientRuntime.ensureIdentity = async () => {};
     realClientRuntime.connection.connect = async hostId => {
       assert.equal(hostId, 'host-remote');
-      const pair = await makePair(remote), dial = ++poolDials;
+      const dial = ++poolDials;
+      if (dialFailure) { const error = dialFailure; dialFailure = undefined; throw error; }
+      const pair = await makePair(remote);
+      pooledPair = pair;
       const rpc = pair.rpcClient.rpc;
       pair.rpcClient.rpc = async (method, payload, signal) => {
         if (dial === 1 && method === 'harness.transport.describe') {
@@ -370,9 +379,44 @@ function createLoopbackHandler(allowedPorts) {
       freshLease = await healthPool.retain('host-remote', until);
       const features = await freshLease.query((live, signal) => live.client.rpc('harness.transport.describe', {}, signal), until);
       assert.ok(features.capabilities.includes('harness.remote.v3'));
-      assert.equal(poolDials, 2, 'Remote 0.6.10 must dial instead of returning the stale pooled carrier');
+      assert.equal(poolDials, 2, 'Remote must dial instead of returning the stale pooled carrier');
       assert.equal(realClientRuntime.gatewaySwitch.status().mode, 'local');
-      console.log('PASS native Remote 0.6.10 pool: silent stale carrier evicted and fresh RPC roundtrip succeeds');
+      console.log(`PASS native Remote ${remotePkg.version} pool: silent stale carrier evicted and fresh RPC roundtrip succeeds`);
+      // Same client, different projection: the cached adapter would replay the
+      // old snapshot then synthesize a projection frame outside the DSH journal.
+      for (const title of ['First', 'Updated']) {
+        historyTitle = title;
+        const follow = freshLease.open('session/follow', { args: { request: { address: { kind: 'session', sessionId: remoteSessionUuid }, assistantStream: true } } }, until)[Symbol.asyncIterator]();
+        try {
+          const first = (await follow.next()).value;
+          assert.equal(first.type, 'snapshot'); assert.equal(first.projections.values.title, title);
+          assert.equal((await follow.next()).value.type, 'assistant-stream');
+        } finally { await follow.return(); }
+      }
+      assert.equal(poolDials, 2);
+      console.log(`PASS Remote ${remotePkg.version}: same-client follow receives updated snapshot, not synthetic projection`);
+      // The native pool must surface policy closes through the stream abort
+      // reason, even when the community stream itself only reports EOF.
+      const gateway = new FederatedGateway({ channels: healthPool, baseHost: 'host-remote', descriptor: () => ({}) });
+      const signal = AbortSignal.timeout(3000), peer = { principal: { kind: 'owner' }, signal };
+      const follow = () => gateway.open('session/follow', { args: { request: { address: { kind: 'session', sessionId: remoteSessionUuid } } } }, signal, peer)[Symbol.asyncIterator]();
+      for (const code of ['TRANSPORT_CLOSED', 'CONNECTION_REPLACED']) {
+        const stream = follow();
+        assert.equal((await stream.next()).value.type, 'snapshot');
+        assert.equal((await stream.next()).value.type, 'assistant-stream');
+        const next = stream.next(), dials = poolDials;
+        pooledPair.disconnect(Object.assign(new Error('policy close'), { code, retryable: false }));
+        await assert.rejects(next, error => error.code === code && error.details.retryable === false);
+        assert.equal(poolDials, dials);
+      }
+      const beforeSetup = poolDials;
+      dialFailure = Object.assign(new Error('handshake timed out'), { code: 'TRANSPORT_SETUP_FAILED' });
+      const resumed = follow();
+      try {
+        assert.equal((await resumed.next()).value.type, 'snapshot');
+        assert.equal(poolDials, beforeSetup + 2, 'one failed setup and one successful redial');
+      } finally { await resumed.return(); }
+      console.log(`PASS Remote ${remotePkg.version}: terminal closes propagated, failed transport setup retried`);
     } finally {
       clearTimeout(keepAlive);
       await oldLease?.release(); await freshLease?.release(); await healthPool.dispose();

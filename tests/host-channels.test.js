@@ -99,6 +99,79 @@ test('normal Remote tools can share an independently held Host without replacing
   await carrier.release(); undo(); await channels.dispose();
 });
 
+test('health confirms only consecutive timeouts and resets after a good probe', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const results = ['RPC_TIMEOUT', null, 'HEALTH_TIMEOUT', 'RPC_TIMEOUT'];
+  let probes = 0, closed = 0;
+  const client = {
+    async rpc() { const code = results[probes++]; if (code) throw Object.assign(new Error(code), { code }); },
+    close() { closed++; },
+  };
+  const channels = new HostChannels({
+    withToolRemote: (_, signal, run) => run({ features: { remoteGateway: true }, client }, signal),
+    remoteTypertGateway: () => ({}),
+  });
+  const lease = await channels.retain('pc');
+  const tick = async ms => { t.mock.timers.tick(ms); await new Promise(resolve => setImmediate(resolve)); };
+  try {
+    await tick(20000);
+    assert.equal(probes, 1); assert.deepEqual(channels.diagnostics().failures, []);
+    assert.equal(await lease.query(remote => remote.client), client);
+    await tick(2000);
+    assert.equal(probes, 2); assert.equal(channels.diagnostics().entries[0].state, 'connected');
+    await tick(19999); assert.equal(probes, 2);
+    await tick(1);
+    assert.equal(probes, 3); assert.equal(closed, 0);
+    assert.equal(channels.diagnostics().entries[0].state, 'connected'); assert.deepEqual(channels.diagnostics().failures, []);
+    await tick(2000);
+    assert.equal(probes, 4); assert.equal(closed, 1);
+    assert.equal(channels.diagnostics().failures[0].code, 'RPC_TIMEOUT');
+  } finally { await lease.release(); await channels.dispose(); }
+});
+
+test('hard probe failures retire the background channel immediately; release cancels a pending confirmation', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const code of ['CLIENT_CLOSED', 'TRANSPORT_CLOSED', 'CONNECTION_CLOSED', 'CONNECTION_REPLACED', 'CONNECTION_NOT_FOUND', 'RPC_TIMEOUT']) {
+    let probes = 0, closed = 0;
+    const client = { async rpc() { probes++; throw Object.assign(new Error(code), { code }); }, close() { closed++; } };
+    const channels = new HostChannels({
+      withToolRemote: (_, signal, run) => run({ features: { remoteGateway: true }, client }, signal),
+      remoteTypertGateway: () => ({}),
+    });
+    const lease = await channels.retain('pc');
+    t.mock.timers.tick(20000); await new Promise(resolve => setImmediate(resolve));
+    assert.equal(closed, code === 'RPC_TIMEOUT' ? 0 : 1, code);
+    assert.equal(channels.diagnostics().failures[0]?.code, code === 'RPC_TIMEOUT' ? undefined : code);
+    await lease.release(); await channels.dispose(); t.mock.timers.tick(2000);
+    assert.equal(probes, 1);
+  }
+});
+
+test('follow uses a live snapshot and preserves an uncoded shared close as transport loss', async () => {
+  let disconnect;
+  const client = { onClose(fn) { disconnect = fn; return () => { disconnect = undefined; }; } };
+  const channels = new HostChannels({
+    withToolRemote: (_, signal, run) => run({ features: { remoteGateway: true }, client }, signal),
+    remoteTypertGateway: () => ({
+      async *open() { yield { type: 'projection' }; },
+      async *openRaw(endpoint, payload, signal) {
+        assert.equal(endpoint, 'session/follow'); assert.equal(payload.args.sessionId, 's');
+        yield { type: 'snapshot' };
+        if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      },
+    }),
+  });
+  const lease = await channels.retain('pc');
+  try {
+    assert.deepEqual(await Array.fromAsync(lease.open('session/control', {})), [{ type: 'projection' }]);
+    const stream = lease.open('session/follow', { args: { sessionId: 's' } })[Symbol.asyncIterator]();
+    assert.equal((await stream.next()).value.type, 'snapshot');
+    const pending = stream.next(); disconnect(new Error('connection dropped'));
+    await assert.rejects(pending, { code: 'TRANSPORT_CLOSED' });
+  } finally { await lease.release(); await channels.dispose(); }
+  assert.equal(disconnect, undefined);
+});
+
 test('silent transport failure retires the stale carrier so the next read reconnects', { timeout: 1500 }, async () => {
   let connections = 0; const healthStarted = Promise.withResolvers(), connectionEnded = Promise.withResolvers();
   const runtime = {

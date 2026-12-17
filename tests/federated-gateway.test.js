@@ -82,6 +82,93 @@ test('history snapshot maps only the Session envelope and leaves message data un
   assert.deepEqual(releases, ['remote']);
 });
 
+test('remote follow backs off before opening and ends an accepted generation on disconnect', { timeout: 1500 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { gateway } = fixture();
+  const id = gateway.identities.encode('remote', 'session', 'same');
+  const errors = ['CONNECT_TIMEOUT', 'RPC_TIMEOUT', 'TRANSPORT_CLOSED', 'CONNECTION_REPLACED', 'CONNECTION_NOT_FOUND', 'CONNECTION_CLOSED',
+    'TRANSPORT_SETUP_FAILED', 'P2P_FAILED', 'TURN_UNAVAILABLE', 'RELAY_UNAVAILABLE', 'SLOW_CONSUMER',
+    'RTC_FAILED', 'RTC_CLOSED', 'RTC_NEGOTIATION_FAILED', 'RTC_SEND_TIMEOUT'];
+  const fail = code => Object.assign(new Error(code), { code, isDSHRemoteError: true });
+  let attempts = 0, releases = 0;
+  gateway.status('remote', true);
+  gateway.channels.retain = async host => {
+    assert.equal(host, 'remote');
+    const code = errors[attempts++];
+    if (code === 'CONNECT_TIMEOUT') throw fail(code);
+    return {
+      async *open(endpoint, payload) {
+        assert.equal(endpoint, 'session/follow'); assert.equal(payload.args.request.sessionId, 'same');
+        if (code) throw fail(code);
+        yield { type: 'snapshot', header: { id: 'same' }, records: [] };
+        throw fail('HEALTH_TIMEOUT');
+      },
+      release() { releases++; },
+    };
+  };
+  const stream = gateway.open('session/follow', { args: { request: { sessionId: id } } }, owner.signal, owner)[Symbol.asyncIterator]();
+  const first = stream.next();
+  for (const index of errors.keys()) {
+    const delay = Math.min(500 * 2 ** index, 10000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(releases, index);
+    t.mock.timers.tick(delay - 1); await new Promise(resolve => setImmediate(resolve));
+    assert.equal(attempts, index + 1); t.mock.timers.tick(1);
+  }
+  assert.equal((await first).value.header.id, id);
+  const end = stream.next(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(releases, errors.length); t.mock.timers.tick(500);
+  assert.equal((await end).done, true); assert.equal(attempts, errors.length + 1);
+  assert.equal(gateway.statuses.get('remote'), true, 'a single follow failure must not fake an events outage');
+});
+
+test('follow never redials or requests a new generation on an explicitly terminal transport error', { timeout: 1500 }, async () => {
+  for (const code of ['TRANSPORT_CLOSED', 'CONNECTION_REPLACED']) {
+    for (const phase of ['dial', 'open', 'accepted']) {
+      const { gateway } = fixture('remote'); let attempts = 0;
+      const failure = Object.assign(new Error(code), { code, retryable: false });
+      gateway.channels.retain = async () => {
+        attempts++;
+        if (phase === 'dial') throw failure;
+        return { async *open() {
+          if (phase === 'accepted') yield { type: 'snapshot' };
+          if (phase === 'open') throw Object.assign(new Error('wrapped', { cause: failure }), { code });
+          throw failure;
+        } };
+      };
+      const stream = gateway.open('session/follow', { args: { request: { sessionId: 'same' } } }, owner.signal, owner);
+      await assert.rejects(Array.fromAsync(stream), error => error.code === code && error.details.retryable === false);
+      assert.equal(attempts, 1);
+    }
+  }
+});
+
+test('follow does not retry unknown, session, permission or argument errors, or local failures', { timeout: 1500 }, async () => {
+  for (const code of ['session/not-found', 'gateway/forbidden', 'INVALID_MESSAGE', 'UNKNOWN', 'INTERNAL_ERROR', 'RTC_ABORTED', 'RTC_INVALID_STATE', 'HEALTH_TIMEOUT']) {
+    const { gateway } = fixture(); let attempts = 0;
+    const host = code === 'HEALTH_TIMEOUT' ? 'local' : 'remote';
+    const id = gateway.identities.encode(host, 'session', 'same');
+    const fail = () => { attempts++; throw Object.assign(new Error(code), { code }); };
+    gateway.local = () => ({ open: fail });
+    gateway.channels.retain = code === 'INVALID_MESSAGE' ? fail : async () => ({ open: fail });
+    const stream = gateway.open('session/follow', { args: { request: { sessionId: id } } }, owner.signal, owner);
+    await assert.rejects(Array.fromAsync(stream), { code }); assert.equal(attempts, 1);
+  }
+});
+
+test('cancelling remote follow interrupts the retry delay and releases its lease', { timeout: 1500 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { gateway } = fixture('remote'), stop = new AbortController(); let attempts = 0, releases = 0;
+  gateway.channels.retain = async () => ({
+    open() { attempts++; throw Object.assign(new Error('offline'), { code: 'HOST_OFFLINE' }); },
+    release() { releases++; },
+  });
+  const pending = Array.fromAsync(gateway.open('session/follow', { args: { request: { sessionId: 'same' } } }, stop.signal, owner));
+  await new Promise(resolve => setImmediate(resolve)); assert.equal(releases, 1);
+  stop.abort(); assert.deepEqual(await pending, []);
+  t.mock.timers.tick(10000); assert.equal(attempts, 1);
+});
+
 test('native workspace and control streams receive one combined baseline', async () => {
   const { gateway } = fixture();
   for (const endpoint of ['workspace/follow', 'session/control']) {

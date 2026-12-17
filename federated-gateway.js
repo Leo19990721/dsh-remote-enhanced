@@ -270,11 +270,31 @@ export class FederatedGateway {
         return;
       }
       const target = owner.input(endpoint, payload);
-      const channel = await owner.channel(target.hostId, peer, signal);
-      try {
-        for await (const frame of await channel.open(endpoint, target.payload, signal, uplink)) yield target.hostId === owner.baseHost ? frame : owner.frame(channel, endpoint, frame, target.descriptor);
-      } catch (error) { signal.throwIfAborted(); throw hostConnectionError(error, target.hostId, owner.hostNames.get(target.hostId)); }
-      finally { await channel.release?.(); }
+      const history = endpoint === 'session/follow' && target.hostId !== 'local';
+      let delay = 500;
+      while (!signal.aborted) {
+        let channel, opened = false;
+        try {
+          channel = await owner.channel(target.hostId, peer, signal);
+          for await (const frame of await channel.open(endpoint, target.payload, signal, uplink)) {
+            if (history && frame?.type === 'snapshot') { opened = true; delay = 500; }
+            yield target.hostId === owner.baseHost ? frame : owner.frame(channel, endpoint, frame, target.descriptor);
+          }
+          return;
+        } catch (error) {
+          signal.throwIfAborted();
+          // channel() wraps acquisition errors, including unknown business failures.
+          const upstream = channel ? error : error.cause ?? error;
+          if (!history || !retryableHostError(upstream, { follow: true })) {
+            throw channel ? hostConnectionError(error, target.hostId, owner.hostNames.get(target.hostId)) : error;
+          }
+        } finally { await channel?.release?.(); }
+        await pause(delay, signal);
+        // Only an accepted journal generation can end as a carrier loss. Let
+        // DSH reopen it: a second snapshot in the same generation is invalid.
+        if (opened) return;
+        delay = Math.min(delay * 2, 10000);
+      }
     } };
   }
   async *openHost(host, endpoint, payload, signal, peer) {

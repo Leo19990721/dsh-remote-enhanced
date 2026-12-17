@@ -44,6 +44,9 @@ const { once } = require('node:events');
     assert.fail('unexpected quota RPC');
   };
   let remoteOnline = true, remoteGeneration = 0, catalogFailures = 0, lateCatalog = false;
+  let dropHistory, historyFailures = 0;
+  const remoteRecords = [];
+  const record = seq => ({ type: 'event', event: { seq, time: seq, type: 'fixture/message', data: { text: 'message ' + seq } } });
   const drops = new Set();
   const raw = hostId => ({
     async call(endpoint, payload) {
@@ -69,10 +72,19 @@ const { once } = require('node:events');
       if (hostId === 'remote') drops.add(close);
       try {
         if (endpoint === '$events') yield { type: 'ready', clientId: 'c-' + hostId + '-' + remoteGeneration, host: { home: 'C:/' } };
-        else if (endpoint === 'session/follow') yield { type: 'snapshot', header: { id: 'same', version: 3, createdAt: 0, isSeeded: false }, cursor: -1, records: [], hasMore: false, projections: { asOfSeq: -1, values: {} }, assistantStream: { revision: 0 } };
+        else if (endpoint === 'session/follow') {
+          if (hostId === 'remote' && historyFailures > 0) {
+            historyFailures--; throw Object.assign(new Error('reopen timeout'), { code: 'RPC_TIMEOUT' });
+          }
+          if (hostId === 'remote') dropHistory = close;
+          const records = hostId === 'remote' ? [record(0), ...remoteRecords] : [], cursor = records.length - 1;
+          yield { type: 'snapshot', header: { id: 'same', version: 3, createdAt: 0, isSeeded: false }, cursor, records, hasMore: false, projections: { asOfSeq: cursor, values: cursor > 0 ? { title: 'Recovered' } : {} }, assistantStream: { revision: 0 } };
+          if (cursor === 1) { yield record(1); remoteRecords.push(record(2)); yield record(2); }
+        }
         else if (endpoint === 'session/control') yield { type: 'baseline', value: { projections: {} } };
         else if (endpoint === 'workspace/follow') yield { type: 'baseline', value: { items: [{ workspaceId: 'w', title: 'Desktop', path: 'C:/Desktop', sessionIds: ['same', ...hostId === 'remote' && lateCatalog ? ['late'] : []] }], archivedSessionIds: [], pinnedSessionIds: [] } };
-        await ended;
+        const reason = await ended;
+        if (reason instanceof Error) throw reason;
         if (!signal.aborted && hostId === 'remote') throw new Error('synthetic remote disconnect');
       } finally { signal.removeEventListener('abort', close); drops.delete(close); }
     })(); },
@@ -208,6 +220,21 @@ const { once } = require('node:events');
     const localFollowCount = () => calls.filter(row => row[0] === 'local' && row[1] === 'session/follow').length;
     const localCount = localFollowCount();
     const beforeOffline = quotaNotices;
+    phase = 'history-only disconnect without an events or socket reset';
+    const history = sessions.manager.sessions.get('same').eventSource;
+    await wait(() => history.getSnapshot().entries.length === 1);
+    const eventsCount = () => calls.filter(row => row[0] === 'remote' && row[1] === '$events').length;
+    const eventOpens = eventsCount(), socketCount = sockets.length;
+    remoteRecords.push(record(1)); historyFailures = 2;
+    dropHistory(Object.assign(new Error('shared probe failed'), { code: 'HEALTH_TIMEOUT' }));
+    await wait(() => history.getSnapshot().entries.length === 3);
+    assert.deepEqual(Array.from(history.getSnapshot().entries, row => row.event.data.text), ['message 0', 'message 1', 'message 2']);
+    assert.equal(binding.session.projections.faceOf('title').getSnapshot(), 'Recovered');
+    assert.equal(binding.session.getSnapshot().openState, 'open'); assert.equal(binding.session.getSnapshot().openError, null);
+    assert.equal(historyFailures, 0); assert.equal(eventsCount(), eventOpens); assert.equal(sockets.length, socketCount);
+    assert.equal(quotaNotices, beforeOffline); assert.equal(localFollowCount(), localCount);
+    console.log('PASS accepted history generation replaced after isolated HEALTH_TIMEOUT and two failed reopens, no duplicate entries');
+    phase = 'whole remote Host offline and online';
     remoteOnline = false; for (const drop of drops) drop();
     await wait(() => binding.session.getSnapshot().openError !== null && quotaNotices === beforeOffline + 1);
     assert.equal(local.binding.session.getSnapshot().openError, null);

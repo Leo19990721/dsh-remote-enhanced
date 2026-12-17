@@ -14,17 +14,22 @@ export class HostChannels {
   }
   async watchHealth(entry) {
     if (!entry.remote?.client?.rpc) return;
+    let confirming = false;
     while (!entry.stop.signal.aborted) {
-      await waitDelay(this.healthIntervalMs, entry.stop.signal);
+      await waitDelay(confirming ? Math.min(2000, this.healthIntervalMs) : this.healthIntervalMs, entry.stop.signal);
       if (entry.stop.signal.aborted) return;
       const deadline = AbortSignal.timeout(this.healthTimeoutMs), active = AbortSignal.any([deadline, entry.stop.signal]);
       try {
         await waitFor(entry.remote.client.rpc('harness.transport.describe', {}, active), active);
+        confirming = false;
         entry.lastHealthAt = Date.now();
         this.lastFailures.delete(entry.hostId);
       } catch (error) {
         if (!entry.stop.signal.aborted) {
           const failure = deadline.aborted ? Object.assign(new Error('Remote health check timed out'), { code: 'HEALTH_TIMEOUT' }) : error;
+          // Confirm a timeout once before retiring every consumer of this carrier.
+          const timeout = failure?.code === 'HEALTH_TIMEOUT' || failure?.code === 'RPC_TIMEOUT';
+          if (timeout && !confirming) { confirming = true; continue; }
           this.lastFailures.set(entry.hostId, { at: Date.now(), code: failure?.code || 'TRANSPORT_FAILED' });
           entry.stop.abort(failure);
           // Releasing a tool lease alone leaves an apparently connected carrier
@@ -34,7 +39,7 @@ export class HostChannels {
             // Native Remote owns its explicitly selected foreground connection.
             // A deliberate CLIENT_CLOSED would suppress its automatic reconnect.
             const foreground = this.runtime.status?.()?.connectedTargetDeviceId === entry.hostId;
-            if (!foreground && (deadline.aborted || ['RPC_TIMEOUT', 'CLIENT_CLOSED', 'TRANSPORT_CLOSED', 'CONNECTION_CLOSED', 'CONNECTION_REPLACED', 'CONNECTION_NOT_FOUND'].includes(error?.code))) {
+            if (!foreground && (timeout || ['CLIENT_CLOSED', 'TRANSPORT_CLOSED', 'CONNECTION_CLOSED', 'CONNECTION_REPLACED', 'CONNECTION_NOT_FOUND'].includes(failure?.code))) {
               void Promise.resolve(entry.remote.client.close?.()).catch(() => {});
             }
           } catch { /* The failed Enhanced lease must still be released. */ }
@@ -89,8 +94,9 @@ export class HostChannels {
         entry.signal = active;
         const disconnected = remote.client?.onClose?.(error => {
           if (entry.stop.signal.aborted) return;
-          this.lastFailures.set(hostId, { at: Date.now(), code: error?.code || 'TRANSPORT_CLOSED' });
-          entry.stop.abort(error || new Error('Remote Host disconnected')); hold.resolve();
+          const failure = error?.code ? error : Object.assign(new Error('Remote Host disconnected', { cause: error }), { code: 'TRANSPORT_CLOSED' });
+          this.lastFailures.set(hostId, { at: Date.now(), code: failure.code });
+          entry.stop.abort(failure); hold.resolve();
         });
         const ended = () => { entry.stop.abort(active.reason || new Error('Remote authorization ended')); hold.resolve(); };
         active.addEventListener('abort', ended, { once: true });
@@ -151,7 +157,11 @@ export class HostChannels {
             const streamSignal = AbortSignal.any([active(operationSignal), stop.signal]);
             let iterator;
             try {
-              const source = await openHostStream(entry.gateway, endpoint, payload, streamSignal, uplink, streamOptions);
+              // Remote 0.6.10/11's cached follow synthesizes non-journal projection
+              // frames. Request the live snapshot on the same authenticated gateway.
+              const source = endpoint === 'session/follow' && typeof entry.gateway.openRaw === 'function'
+                ? await entry.gateway.openRaw(endpoint, payload, streamSignal)
+                : await openHostStream(entry.gateway, endpoint, payload, streamSignal, uplink, streamOptions);
               iterator = source[Symbol.asyncIterator]();
               for (;;) {
                 const next = await iterator.next();
