@@ -43,11 +43,11 @@ const { once } = require('node:events');
     if (args.op === 'close') { assert.equal(handles.delete(args.id), true); closedHandles.push(args.id); return { closed: true }; }
     assert.fail('unexpected quota RPC');
   };
-  let remoteOnline = true, remoteGeneration = 0, catalogFailures = 0, lateCatalog = false;
+  let remoteOnline = true, remoteGeneration = 0, catalogFailures = 0, lateCatalog = false, modelVersion = 'v1';
   let dropHistory, historyFailures = 0;
   const remoteRecords = [];
   const record = seq => ({ type: 'event', event: { seq, time: seq, type: 'fixture/message', data: { text: 'message ' + seq } } });
-  const drops = new Set();
+  const drops = new Set(), modelChanges = new Map();
   const raw = hostId => ({
     async call(endpoint, payload) {
       calls.push([hostId, endpoint, payload]);
@@ -60,7 +60,7 @@ const { once } = require('node:events');
       }
       if (endpoint === 'session/modelCatalog' || endpoint === 'models/catalog') {
         if (endpoint !== (hostId === 'local' ? modelEndpoint : peerModelEndpoint)) return { ok: false, error: { code: 'gateway/invocation-unavailable', message: 'No such fixture method', details: {} } };
-        return { ok: true, value: { groups: [{ id: hostId, name: hostId, models: [{ id: 'm', name: hostId + ' model' }] }], failures: [] } };
+        return { ok: true, value: { groups: [{ id: hostId, name: hostId, models: [{ id: 'm', name: hostId + ' ' + modelVersion }] }], failures: [] } };
       }
       return { ok: true, value: undefined };
     },
@@ -71,14 +71,18 @@ const { once } = require('node:events');
       const ended = new Promise(resolve => { close = resolve; signal.addEventListener('abort', resolve, { once: true }); });
       if (hostId === 'remote') drops.add(close);
       try {
-        if (endpoint === '$events') yield { type: 'ready', clientId: 'c-' + hostId + '-' + remoteGeneration, host: { home: 'C:/' } };
+        if (endpoint === '$events') {
+          yield { type: 'ready', clientId: 'c-' + hostId + '-' + remoteGeneration, host: { home: 'C:/' } };
+          const changed = Promise.withResolvers(); modelChanges.set(hostId, changed.resolve);
+          if (await Promise.race([changed.promise, ended.then(() => false)])) yield { type: 'emit', event: 'llm/models-updated', args: [] };
+        }
         else if (endpoint === 'session/follow') {
           if (hostId === 'remote' && historyFailures > 0) {
             historyFailures--; throw Object.assign(new Error('reopen timeout'), { code: 'RPC_TIMEOUT' });
           }
           if (hostId === 'remote') dropHistory = close;
           const records = hostId === 'remote' ? [record(0), ...remoteRecords] : [], cursor = records.length - 1;
-          yield { type: 'snapshot', header: { id: 'same', version: 3, createdAt: 0, isSeeded: false }, cursor, records, hasMore: false, projections: { asOfSeq: cursor, values: cursor > 0 ? { title: 'Recovered' } : {} }, assistantStream: { revision: 0 } };
+          yield { type: 'snapshot', header: { id: 'same', version: 3, createdAt: 0, isSeeded: false }, cursor, records, hasMore: false, projections: { asOfSeq: cursor, values: { modelSelection: { next: { provider: hostId, model: 'm' } }, ...cursor > 0 ? { title: 'Recovered' } : {} } }, assistantStream: { revision: 0 } };
           if (cursor === 1) { yield record(1); remoteRecords.push(record(2)); yield record(2); }
         }
         else if (endpoint === 'session/control') yield { type: 'baseline', value: { projections: {} } };
@@ -98,13 +102,15 @@ const { once } = require('node:events');
     return { ...raw('remote'), query: (run, signal) => run({ client: { rpc: quotaRpc } }, signal), release: async () => {} };
   } }, descriptor: endpoint => descriptors.get(endpoint) }); } });
   await hostFiber.inertia; assert.equal(hostFiber.state, 2);
+  let modelReads = 0;
   const server = createServer((req, res) => {
+    if (req.url === '/dsh-session-hosts/modelCatalog') modelReads++;
     const route = [...routes.values()].find(row => req.url.startsWith(row.path + '/'));
     if (route) void route.handler(req, res).catch(error => res.destroy(error));
     else {
       const endpoint = new URL(req.url, 'http://test').pathname.slice(5); let body = '';
       req.on('data', chunk => body += chunk); req.on('end', async () => {
-        try { const m = JSON.parse(body), result = await raw('remote').call(endpoint, m.payload); res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ type: 'server-response', rpcId: m.rpcId, result })); }
+        try { const m = JSON.parse(body), result = await raw('remote').call(endpoint === modelEndpoint ? peerModelEndpoint : endpoint, m.payload); res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ type: 'server-response', rpcId: m.rpcId, result })); }
         catch (error) { res.destroy(error); }
       });
     }
@@ -161,6 +167,10 @@ const { once } = require('node:events');
     assert.ok(sockets.some(url => url.includes('/api/remote.mux')));
     const models = browserModule('@deepseek-ai/dsh-client-ui-model-selection', { ...modules, '@deepseek-ai/dsh-client-ui-primitives': {}, '@deepseek-ai/dsh-client-ui-primitives/client': {}, '@deepseek-ai/dsh-util-values': r('@deepseek-ai/dsh-util-values') });
     const modelFiber = ctx.plugin(models.ModelDirectoryResolver); fibers.push(modelFiber); await modelFiber.inertia; assert.equal(modelFiber.state, 2);
+    const resolver = ctx.get('modelDirectories'), rawResolver = resolver[Symbol.for('cordis.original')];
+    const nativeFor = rawResolver.directoryFor, a = resolver.directoryFor('same'), nativeCatalog = a.catalog;
+    phase = 'native selector ready before hot mount';
+    await wait(() => a.store.getSnapshot().routable);
     const uiSetup = ctx.plugin({ apply(scope) {
       scope.provide('slots', { entries: () => [], inject(_key, factory) { scope.effect(factory); }, subscribe: () => () => {} });
       scope.provide('locale', { register: () => () => {}, bind: () => key => key });
@@ -184,6 +194,8 @@ const { once } = require('node:events');
     } }); fibers.push(quotaConsumer); await quotaConsumer.inertia;
     assert.equal(ctx.get('remoteSubscriptionQuota'), undefined);
     assert.equal(quotaServices.length, 0);
+    let resets = 0;
+    ctx.on('connection/reset', () => { resets++; });
     clientEntry = ctx.plugin(factory(id => modules[id] || (() => { throw new Error('Unexpected client module ' + id); })()));
     phase = 'production client activation'; await bounded(clientEntry.inertia); assert.equal(clientEntry.state, 2);
     phase = 'optional quota service install and exact remote responses';
@@ -214,9 +226,22 @@ const { once } = require('node:events');
     const local = sessions.retain(localId, { source: 'mainView' }); await local.ready;
     assert.equal(sessions.binding('same'), binding);
     await wait(() => calls.filter(row => row[0] === 'remote' && row[1] === 'session/follow').length >= 2);
-    const a = ctx.get('modelDirectories').directoryFor('same'), b = ctx.get('modelDirectories').directoryFor(localId);
-    await Promise.all([a.load(), b.load()]);
+    phase = 'existing and newly mounted selectors load without opening the menu';
+    const b = resolver.directoryFor(localId);
+    assert.notEqual(a.catalog, nativeCatalog); assert.equal(resolver.directoryFor('same'), a);
+    const routable = () => a.store.getSnapshot().routable && b.store.getSnapshot().routable;
+    await wait(() => resets > 0 && routable());
+    assert.equal(modelReads, 2, 'startup reconnect must preload only once per Host');
     assert.equal(a.store.getSnapshot().groups[0].id, 'remote'); assert.equal(b.store.getSnapshot().groups[0].id, 'local');
+    phase = 'one model refresh per affected Host, even for dual notifications';
+    for (const [hostId, current, other] of [['remote', a, b], ['local', b, a]]) {
+      const initial = current.catalog.store.getSnapshot(), unaffected = other.catalog.store.getSnapshot();
+      const reads = () => calls.filter(([id, endpoint]) => id === hostId && endpoint === (id === 'remote' ? peerModelEndpoint : modelEndpoint)).length;
+      const count = reads();
+      modelChanges.get(hostId)(true);
+      await wait(() => current.catalog.store.getSnapshot() !== initial && current.store.getSnapshot().routable);
+      assert.equal(reads(), count + 1); assert.equal(other.catalog.store.getSnapshot(), unaffected);
+    }
     const localFollowCount = () => calls.filter(row => row[0] === 'local' && row[1] === 'session/follow').length;
     const localCount = localFollowCount();
     const beforeOffline = quotaNotices;
@@ -263,21 +288,34 @@ const { once } = require('node:events');
     assert.equal(catalogState.eventReady, true);
     assert.doesNotMatch(JSON.stringify(inspectViews()), /Late remote Session|sessionId|viewId|\"late\"/);
     phase = 'idle browser view eviction and native reconnect';
+    await wait(routable);
+    const names = state => state.groups[0].models[0].name;
+    assert.deepEqual([a, b].map(row => names(row.store.getSnapshot())), ['remote v1', 'local v1']);
+    const previousResets = resets;
     const beforeEviction = binding;
     const muxUrl = sockets.filter(url => url.includes('/dsh-session-hosts/mux')).at(-1);
     const expiredViewId = new URL(muxUrl).searchParams.get('viewId');
     const evict = await fetch(base + 'dsh-session-hosts/close', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ type: 'client-request', rpcId: 'synthetic-expiry', method: 'close', payload: { viewId: expiredViewId } }) });
     assert.equal((await evict.json()).result.ok, true);
+    modelVersion = 'v2';
     await wait(() => sockets.filter(url => url.includes('/dsh-session-hosts/mux')).some(url => new URL(url).searchParams.get('viewId') !== expiredViewId));
     await wait(() => ctx.get('connection').state.getSnapshot() === 'connected');
     await wait(() => beforeEviction.session.getSnapshot().openState === 'open');
     assert.equal(sessions.binding('same'), beforeEviction);
-    await a.catalog.load();
+    await wait(() => resets > previousResets && routable() && inspectViews().flatMap(view => view.hosts).some(row => row.hostId === 'remote' && row.eventReady && row.catalogReady));
+    assert.equal(resolver.directoryFor('same'), a); assert.equal(resolver.directoryFor(localId), b);
+    assert.deepEqual([a, b].map(row => names(row.store.getSnapshot())), ['remote v2', 'local v2']);
+    assert.deepEqual((await Promise.all([a.load(), b.load()])).map(names), ['remote v2', 'local v2']);
+    console.log('PASS connection reset refreshed both retained selectors from v1 to v2 without duplicate startup loads');
     const retainedAcrossReload = sessions.retain('same', { source: 'mainView' }); await retainedAcrossReload.ready;
     phase = 'production client unload';
     let staleNotices = 0;
     quota.subscribe(() => staleNotices++);
+    const resetsBeforeUnload = resets, readsBeforeUnload = modelReads;
     await bounded(clientEntry.dispose());
+    await wait(() => resets > resetsBeforeUnload);
+    assert.equal(modelReads, readsBeforeUnload, 'unloaded adapter ignores the native reconnect');
+    assert.equal(rawResolver.directoryFor, nativeFor); assert.equal(a.catalog, nativeCatalog);
     assert.equal(ctx.get('remoteSubscriptionQuota'), undefined);
     assert.equal(quotaDisposals, 1, 'Cordis disposes an injected consumer automatically');
     const beforeDisposedRead = quotaCalls.length;
@@ -286,6 +324,9 @@ const { once } = require('node:events');
     phase = 'production client reactivation';
     clientEntry = ctx.plugin(factory(id => modules[id] || (() => { throw new Error('Unexpected client module ' + id); })()));
     await bounded(clientEntry.inertia);
+    phase = 'restored selector preloads after hot reactivation';
+    assert.notEqual(a.catalog, nativeCatalog); assert.equal(resolver.directoryFor('same'), a);
+    await wait(() => a.store.getSnapshot().routable);
     phase = 'reactivated workspace follow and service reinjection';
     await wait(() => quotaServices.length === 2 && inspectViews().flatMap(view => view.hosts).some(row => row.hostId === 'remote' && row.workspaceRows === 1));
     assert.equal(sessions.binding('same'), beforeEviction);

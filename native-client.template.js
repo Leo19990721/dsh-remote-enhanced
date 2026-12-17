@@ -28,7 +28,7 @@ window.__ModuleLoader__.load({
           ctx.connection.reconnect();
         }, 'remote-workspaces: native request carrier');
         ctx.effect(() => installSessionResidency(ctx.sessions), 'remote-workspaces: recently viewed sessions');
-        const models = installSessionModels(ctx.modelDirectories, carrier, stop.signal);
+        const models = installSessionModels(ctx.modelDirectories, carrier, stop.signal, ctx);
         ctx.effect(() => models, 'remote-workspaces: session model catalogs');
         const quota = createRemoteSubscriptionQuota(carrier);
         ctx.effect(() => quota.dispose, 'remote-workspaces: subscription quota lifetime');
@@ -37,7 +37,8 @@ window.__ModuleLoader__.load({
         ctx.inject(['remote.workspaceFiles', 'sidebarRight', 'sidebarRightTabs', 'resources', 'contextMenus', 'fileActions', 'fileDrag', 'shortcuts'], resourceCtx => {
           resourceCtx.effect(() => installSessionResources(resourceCtx, carrier, React, stop.signal), 'remote-workspaces: session resources');
         });
-        for (const event of ['llm/adapters-updated', 'llm/models-updated', 'settings/document-updated', 'credentials/record-updated', 'credentials/reference-updated']) ctx.remote.$on(event, () => models.refresh());
+        // The base Host forwards native events as well as catalogChanged.
+        for (const event of ['llm/adapters-updated', 'llm/models-updated', 'settings/document-updated', 'credentials/record-updated', 'credentials/reference-updated']) ctx.remote.$on(event, () => models.refresh(carrier.baseHost));
         ctx.effect(() => installSessionUploadCarrier(ctx.fileUpload, carrier), 'remote-workspaces: session attachments');
         // Preserve the native folder component and every action. Only avoid
         // path-tree grouping, which would nest identically named computers,
@@ -84,7 +85,7 @@ window.__ModuleLoader__.load({
             for await (const status of carrier.status(stop.signal)) {
               quota.updateStatus(status);
               if (!status.online) { offline.add(status.hostId); continue; }
-              if (status.catalogChanged) { models.refresh(status.hostId); continue; }
+              if (status.catalogChanged) { if (status.hostId !== carrier.baseHost) models.refresh(status.hostId); continue; }
               if (!offline.delete(status.hostId)) continue;
               models.refresh(status.hostId);
               for (const session of ctx.sessions.manager?.sessions?.values() || []) {

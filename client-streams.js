@@ -100,7 +100,7 @@ class StreamInbox {
   }
 }
 function carrierError(message) { return Object.assign(new Error(message), { dshRemoteStreamFailure: { kind: 'carrier' } }); }
-async function waitForSignal(promise, signal) {
+export async function waitForSignal(promise, signal) {
   if (!signal) return promise;
   signal.throwIfAborted(); let abort;
   const cancelled = new Promise((_, reject) => { abort = () => reject(signal.reason); signal.addEventListener('abort', abort, { once: true }); });
