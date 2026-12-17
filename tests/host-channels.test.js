@@ -126,6 +126,7 @@ test('health confirms only consecutive timeouts and resets after a good probe', 
     await tick(2000);
     assert.equal(probes, 4); assert.equal(closed, 1);
     assert.equal(channels.diagnostics().failures[0].code, 'RPC_TIMEOUT');
+    assert.deepEqual(channels.diagnostics().teardownCounts, { 'health-timeout': 1 });
   } finally { await lease.release(); await channels.dispose(); }
 });
 
@@ -170,6 +171,23 @@ test('follow uses a live snapshot and preserves an uncoded shared close as trans
     await assert.rejects(pending, { code: 'TRANSPORT_CLOSED' });
   } finally { await lease.release(); await channels.dispose(); }
   assert.equal(disconnect, undefined);
+  assert.deepEqual(channels.diagnostics().teardownCounts, { 'remote-close': 1 });
+});
+
+test('bounded teardown records distinguish final release from revoked authorization without adding failures', async () => {
+  const auth = new AbortController();
+  const channels = new HostChannels({
+    withToolRemote: (_, signal, run) => run({ features: { remoteGateway: true } }, AbortSignal.any([signal, auth.signal])),
+    remoteTypertGateway: () => ({}),
+  });
+  for (let i = 0; i < 24; i++) await (await channels.retain('pc')).release();
+  const lease = await channels.retain('pc');
+  auth.abort(); await lease.release(); await channels.dispose();
+  const { failures, teardownCounts, teardowns } = channels.diagnostics();
+  assert.deepEqual(failures, []);
+  assert.deepEqual(teardownCounts, { release: 24, 'auth-aborted': 1 });
+  assert.equal(teardowns.length, 20);
+  assert.equal(teardowns.at(-1).reason, 'auth-aborted');
 });
 
 test('silent transport failure retires the stale carrier so the next read reconnects', { timeout: 1500 }, async () => {

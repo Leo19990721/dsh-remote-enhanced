@@ -1,5 +1,5 @@
 import { SurfaceIdentities, mapInput, mapSchema, schemaOf } from './federated-identities.js';
-import { combineBaselines, StreamQueue, pause } from './federated-streams.js';
+import { abortable, combineBaselines, StreamQueue, pause } from './federated-streams.js';
 import { FederatedEvents } from './federated-events.js';
 import { readRemoteFile, renderRemoteOffice } from './federated-files.js';
 import { stopRemoteChild } from './federated-child-control.js';
@@ -19,6 +19,7 @@ export class FederatedGateway {
     this.statuses = new Map(); this.statusListeners = new Set();
     this.catalogs = new Map(); this.catalogInflight = undefined; this.catalogReads = new Map(); this.catalogErrors = new Map();
     this.catalogStatus = new Map(); this.catalogStatusSeq = 0;
+    this.catalogChanges = new Map();
     this.freshCatalogs = new Set();
   }
   owner(peer) { if (peer?.principal?.kind !== 'owner') throw new Error('OWNER_REQUIRED'); peer.signal?.throwIfAborted(); }
@@ -37,15 +38,46 @@ export class FederatedGateway {
   status(hostId, online) {
     if (this.statuses.get(hostId) === online) return;
     if (!online) {
-      this.freshCatalogs.delete(hostId);
-      this.resetCatalogStatus(hostId);
-      this.catalogReads.delete(hostId);
+      this.endCatalogGeneration(hostId);
     }
     this.statuses.set(hostId, online);
     for (const listener of this.statusListeners) listener({ hostId, online });
   }
-  resetCatalogStatus(hostId) { this.catalogStatus.delete(hostId); }
-  removeCatalogStatus(hostId, sessionId) { this.catalogStatus.get(hostId)?.delete(sessionId); }
+  endCatalogGeneration(hostId) {
+    this.freshCatalogs.delete(hostId);
+    // A slow next pull may serve these rows after the Controller clears its
+    // stores. Preserve delivered status, not an unconfirmed old-generation hint.
+    const updates = this.catalogStatus.get(hostId), published = this.events.publishedCatalogs.get(hostId);
+    if (updates && published && this.catalogs.has(hostId)) {
+      this.catalogs.set(hostId, this.catalogs.get(hostId).map(row => {
+        if (!updates.has(row.sessionId)) return row;
+        const sent = published.get(this.identities.encode(hostId, 'session', row.sessionId));
+        return sent ? { ...row, running: sent.running, agentAvailable: sent.agentAvailable } : row;
+      }));
+    }
+    this.catalogStatus.delete(hostId);
+    this.catalogReads.delete(hostId);
+    this.catalogChanges.delete(hostId);
+  }
+  // Keep the list fallback consistent with live events. Replay only changes
+  // received during a read, so a late snapshot cannot resurrect a deletion.
+  recordCatalogRow(hostId, sessionId, row) {
+    if (hostId === 'local') return;
+    this.catalogStatus.get(hostId)?.delete(sessionId);
+    this.updateCatalog(hostId, sessionId, { row });
+  }
+  recordCatalogActivity(hostId, sessionId, updatedAt) {
+    if (hostId !== 'local') this.updateCatalog(hostId, sessionId, { updatedAt });
+  }
+  updateCatalog(hostId, sessionId, change) {
+    this.catalogChanges.get(hostId)?.push([sessionId, change]);
+    const rows = this.catalogs.get(hostId) || [];
+    const index = rows.findIndex(row => row.sessionId === sessionId);
+    const row = applyCatalogChange(rows[index], change);
+    if (row === rows[index]) return;
+    if (row) this.catalogs.set(hostId, index < 0 ? [row, ...rows] : rows.with(index, row));
+    else if (index >= 0) this.catalogs.set(hostId, rows.toSpliced(index, 1));
+  }
   recordCatalogStatus(hostId, sessionId, running) {
     if (hostId === 'local' || typeof sessionId !== 'string' || typeof running !== 'boolean') return;
     let updates = this.catalogStatus.get(hostId);
@@ -62,12 +94,13 @@ export class FederatedGateway {
     for (const [hostId, online] of this.statuses) queue.push({ hostId, online });
     try { yield* queue.iterate(signal); } finally { this.statusListeners.delete(listener); }
   }
-  async directory(signal) {
+  async directory(signal, fallback = []) {
     try {
-      const hosts = await this.hosts(AbortSignal.any([signal, AbortSignal.timeout(3000)]));
+      const active = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
+      const hosts = await abortable(active, () => this.hosts(active));
       for (const host of hosts) this.hostNames.set(host.hostId, host.name);
       return hosts;
-    } catch { signal.throwIfAborted(); return []; }
+    } catch { signal.throwIfAborted(); return fallback; }
   }
   refreshCatalog(hostId, payload, peer) {
     this.owner(peer);
@@ -79,6 +112,7 @@ export class FederatedGateway {
         channel = await this.channel(hostId, peer, signal);
         if (this.catalogReads.get(hostId) !== job) return false;
         const startedAt = this.catalogStatusSeq;
+        const changes = []; this.catalogChanges.set(hostId, changes);
         const result = await channel.call('session/list', payload, signal);
         if (this.catalogReads.get(hostId) !== job) return false;
         signal.throwIfAborted();
@@ -91,9 +125,18 @@ export class FederatedGateway {
           for (const [id, update] of updates) if (update.seq <= startedAt) updates.delete(id);
           if (!updates.size) this.catalogStatus.delete(hostId);
         }
-        this.catalogs.set(hostId, result.value.items); this.catalogErrors.delete(hostId);
+        let items = result.value.items;
+        if (changes.length) {
+          const rows = new Map(items.map(row => [row.sessionId, row]));
+          for (const [id, change] of changes) {
+            const row = applyCatalogChange(rows.get(id), change);
+            if (row) rows.set(id, row); else rows.delete(id);
+          }
+          items = [...rows.values()];
+        }
+        this.catalogs.set(hostId, items); this.catalogErrors.delete(hostId);
         if (this.statuses.get(hostId) === true) this.freshCatalogs.add(hostId);
-        this.events.publishCatalog(hostId, result.value.items.map(row => this.catalogSummary(hostId, row)));
+        this.events.publishCatalog(hostId, items.map(row => this.catalogSummary(hostId, row)));
         return true;
       } catch (error) {
         if (this.catalogReads.get(hostId) !== job) return false;
@@ -102,7 +145,9 @@ export class FederatedGateway {
         this.catalogErrors.set(hostId, { attempts: (previous?.attempts || 0) + 1, failure: signal.aborted ? 'interrupted' : 'read-failed', issue: connectionIssue(error) });
         return false;
       } finally { await channel?.release?.(); }
-    })().finally(() => { if (this.catalogReads.get(hostId) === job) this.catalogReads.delete(hostId); });
+    })().finally(() => {
+      if (this.catalogReads.get(hostId) === job) { this.catalogReads.delete(hostId); this.catalogChanges.delete(hostId); }
+    });
     this.catalogReads.set(hostId, job); return job;
   }
   async recoverCatalog(hostId, peer, signal) {
@@ -141,14 +186,39 @@ export class FederatedGateway {
     if (local.ok) rows.unshift({ hostId: 'local', items: local.value.items });
     rows.sort((a, b) => Number(b.hostId === this.baseHost) - Number(a.hostId === this.baseHost));
     if (!rows.length) return local;
-    return { ok: true, value: { items: rows.flatMap(({ hostId, items }) => items.map(row => this.catalogSummary(hostId, row))) } };
+    return { ok: true, value: { items: rows.flatMap(({ hostId, items }) => {
+      const summaries = items.map(row => this.catalogSummary(hostId, row));
+      this.events.exposeList(hostId, summaries);
+      return summaries;
+    }) } };
   }
   async *participants(signal) {
     yield { hostId: 'local', online: true };
+    const active = AbortSignal.any([signal, this.lifetime]);
+    if (active.aborted) return;
+    const queue = new StreamQueue();
+    if (!this.discovery) {
+      const stop = new AbortController(), listeners = new Set();
+      const discovery = this.discovery = { listeners, stop, hosts: [] };
+      const polling = AbortSignal.any([stop.signal, this.lifetime]);
+      void (async () => {
+        while (!polling.aborted) {
+          discovery.hosts = await this.directory(polling, discovery.hosts);
+          for (const listener of listeners) listener.push(discovery.hosts);
+          await pause(5000, polling);
+        }
+      })().catch(error => { for (const listener of listeners) listener.end(error); });
+    }
+    const { listeners, stop, hosts } = this.discovery;
+    listeners.add(queue); queue.push(hosts);
     const seen = new Set(['local']);
-    while (!signal.aborted) {
-      for (const host of await this.directory(signal)) if (!seen.has(host.hostId)) { seen.add(host.hostId); yield host; }
-      await pause(5000, signal);
+    try {
+      for await (const batch of queue.iterate(active)) {
+        for (const host of batch) if (!seen.has(host.hostId)) { seen.add(host.hostId); yield host; }
+      }
+    } finally {
+      listeners.delete(queue);
+      if (!listeners.size) { this.discovery = undefined; stop.abort(); }
     }
   }
   async channel(hostId, peer, signal) {
@@ -403,6 +473,11 @@ export class FederatedGateway {
     }
     return this.result(host.hostId, endpoint, frame, descriptor);
   }
+}
+
+function applyCatalogChange(previous, change) {
+  if ('row' in change) return change.row;
+  return previous && change.updatedAt > previous.updatedAt ? { ...previous, updatedAt: change.updatedAt } : previous;
 }
 
 // Match only ds-harness-remote's stripArchivedSessionProjections shape:

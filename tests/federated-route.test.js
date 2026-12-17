@@ -1,10 +1,60 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
+import { createServer, request } from 'node:http';
+import { WebSocketServer, WebSocket } from 'ws';
 import { once } from 'node:events';
 import { registerFederatedRoute } from '../federated-route.js';
 import { installSessionCarrier } from '../client-carrier.js';
 import { carrierRegistry } from './carrier-fixture.js';
+
+for (const transport of ['WS', 'HTTP']) test(`${transport} cancellation releases the upstream during loopback write backpressure`, { timeout: 5000 }, async () => {
+  const peer = { principal: { kind: 'owner' }, signal: new AbortController().signal };
+  const disposers = [], done = Promise.withResolvers(), blocked = Promise.withResolvers();
+  let route, upgrade, client, timer, timeout, frames = 0, returned = false;
+  const ctx = {
+    connection: { admit: () => ({ peer }) },
+    webServer: { register(r) { route = r; }, registerUpgrade(r) { upgrade = r; } },
+    effect(factory) { for (const dispose of factory()) if (typeof dispose === 'function') disposers.push(dispose); },
+  };
+  const chunk = 'x'.repeat(1024 * 1024);
+  registerFederatedRoute(ctx, { WebSocketServer, baseHost: () => 'local', descriptor: () => ({}), local: () => ({
+    async *open() {
+      try {
+        for (;;) {
+          frames++; clearTimeout(timer); timer = setTimeout(blocked.resolve, 80);
+          yield chunk;
+        }
+      } finally { returned = true; done.resolve(); }
+    },
+  }) });
+  const server = createServer((req, res) => route.handler(req, res).catch(error => res.destroy(error)));
+  server.on('upgrade', upgrade.handler); server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}/dsh-session-hosts/`;
+  const body = (method, payload) => JSON.stringify({ type: 'client-request', rpcId: 'test', method, payload });
+  const headers = { 'content-type': 'application/json' };
+  const post = async (method, payload) => (await (await fetch(base + method, { method: 'POST', headers, body: body(method, payload) })).json()).result;
+  try {
+    const { viewId } = (await post('attach', {})).value;
+    const stream = { endpoint: 'test/follow', payload: { args: {} } };
+    if (transport === 'WS') {
+      client = new WebSocket(base.replace('http:', 'ws:') + 'mux?viewId=' + viewId);
+      await once(client, 'open'); client.pause(); client.send(JSON.stringify({ type: 'open', streamId: 's', ...stream }));
+    } else {
+      client = request(base + 'stream', { method: 'POST', headers }, res => res.pause());
+      client.on('error', () => {}); client.end(body('stream', { viewId, ...stream }));
+    }
+    await blocked.promise; assert.ok(frames > 0 && !returned);
+    if (transport === 'WS') client.send(JSON.stringify({ type: 'cancel', streamId: 's' }));
+    else assert.equal((await post('close', { viewId })).ok, true);
+    await Promise.race([done.promise, new Promise(resolve => { timeout = setTimeout(resolve, 600); })]);
+    assert.equal(returned, true, `still blocked on frame ${frames}`);
+  } finally {
+    clearTimeout(timer); clearTimeout(timeout);
+    if (transport === 'WS') client?.terminate(); else client?.destroy();
+    for (const dispose of disposers.reverse()) await dispose();
+    server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
+  }
+});
 
 // Isolated loopback HTTP test on an OS-assigned port. No user Host, profile,
 // sessions, credentials or GUI are involved; the server closes within this test.

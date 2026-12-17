@@ -272,6 +272,179 @@ test('pending remote discovery never delays local native baseline or ready frame
   }
 });
 
+test('three subscriptions share one discovery timer, replay known peers and stop on last exit or view abort', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const view = new AbortController(), stops = Array.from({ length: 3 }, () => new AbortController());
+  let polls = 0;
+  const gateway = new FederatedGateway({ lifetime: view.signal, hosts: async () => [{ hostId: 'pc' + ++polls, online: false }] });
+  const streams = stops.map(stop => gateway.participants(stop.signal));
+  for (const stream of streams) {
+    assert.equal((await stream.next()).value.hostId, 'local');
+    assert.equal((await stream.next()).value.hostId, 'pc1');
+  }
+  assert.equal(polls, 1);
+  const next = streams.map(stream => stream.next());
+  t.mock.timers.tick(4999); assert.equal(polls, 1);
+  t.mock.timers.tick(1);
+  assert.deepEqual((await Promise.all(next)).map(x => x.value.hostId), ['pc2', 'pc2', 'pc2']);
+  await streams[0].return(); const remaining = streams.slice(1).map(stream => stream.next());
+  t.mock.timers.tick(5000); await Promise.all(remaining); assert.equal(polls, 3);
+  await Promise.all(streams.slice(1).map(stream => stream.return()));
+  t.mock.timers.tick(20000); assert.equal(polls, 3); assert.equal(gateway.discovery, undefined);
+  const again = gateway.participants(owner.signal);
+  await again.next(); await again.next(); const done = again.next(); view.abort();
+  assert.equal((await done).done, true); t.mock.timers.tick(20000); assert.equal(polls, 4);
+});
+
+test('discovery recovers from ignored timeout and keeps the last successful result only on failure', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const expiry = new AbortController(), late = Promise.withResolvers(), stop = new AbortController();
+  t.mock.method(AbortSignal, 'timeout', () => expiry.signal.aborted ? new AbortController().signal : expiry.signal);
+  let polls = 0;
+  const gateway = new FederatedGateway({ hosts: async () => {
+    if (++polls === 1) return late.promise;
+    if (polls === 2) return [{ hostId: 'pc', name: 'current' }];
+    if (polls === 3) throw new Error('temporary outage');
+    return [];
+  } });
+  const stream = gateway.participants(stop.signal), tick = () => new Promise(resolve => setImmediate(resolve));
+  try {
+    await stream.next(); const first = stream.next(); await tick();
+    expiry.abort(); await tick();
+    t.mock.timers.tick(5000); await tick(); assert.equal(polls, 2);
+    assert.equal((await first).value.hostId, 'pc');
+    late.resolve([{ hostId: 'pc', name: 'stale' }]); await tick(); assert.equal(gateway.hostNames.get('pc'), 'current');
+    t.mock.timers.tick(5000); await tick(); assert.equal(polls, 3);
+    assert.equal(gateway.discovery.hosts[0]?.hostId, 'pc');
+    const joined = gateway.participants(stop.signal); await joined.next(); assert.equal((await joined.next()).value.hostId, 'pc'); await joined.return();
+    t.mock.timers.tick(5000); await tick(); assert.deepEqual(gateway.discovery.hosts, []);
+  } finally { stop.abort(); late.resolve([]); await stream.return(); }
+});
+
+test('list exposure survives failed addition and removal writes until a successful removal', async () => {
+  const { gateway } = fixture();
+  const row = { sessionId: 's', running: false }, id = gateway.identities.encode('remote', 'session', 's');
+  const deliver = summaries => gateway.events.deliver({ hostId: 'remote', summaries }, owner.signal);
+  const failed = deliver([{ ...row, sessionId: id }]); failed.next(); failed.return();
+  gateway.catalogs.set('remote', [row]); gateway.hosts = async () => [];
+  assert.equal((await gateway.list({}, owner.signal, owner)).value.items.at(-1).sessionId, id);
+  assert.equal(gateway.events.publishedCatalogs.get('remote').size, 0);
+  const removal = deliver([]); assert.deepEqual(removal.next().value?.args, [id]); removal.return();
+  assert.deepEqual([...deliver([])], [{ type: 'emit', event: 'api-session/removed', args: [id] }]);
+  assert.deepEqual([...deliver([])], []);
+});
+
+test('a replacement invalidates the previous catalog before stalled upstream cleanup', async () => {
+  const { gateway } = fixture(), cleanup = Promise.withResolvers(), reads = [];
+  let opens = 0;
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  gateway.channels.retain = async () => ({
+    async *open(_, __, signal) {
+      const current = ++opens;
+      try { yield { type: 'ready', clientId: 'remote' }; await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true })); }
+      finally { if (current === 1) await cleanup.promise; }
+    },
+    call() { const read = Promise.withResolvers(); reads.push(read); return read.promise; },
+  });
+  const open = () => gateway.open('$events', {}, owner.signal, owner)[Symbol.asyncIterator]();
+  const first = open(), next = open();
+  try {
+    await first.next(); await tick(); assert.equal(reads.length, 1);
+    await next.next(); await tick(); assert.equal(opens, 2); assert.equal(reads.length, 2);
+    reads[0].resolve({ ok: true, value: { items: [{ sessionId: 'old' }] } }); await tick();
+    assert.equal(gateway.catalogs.has('remote'), false); assert.equal(gateway.freshCatalogs.has('remote'), false);
+    cleanup.resolve(); await first.return();
+    reads[1].resolve({ ok: true, value: { items: [{ sessionId: 'new' }] } }); await tick();
+    assert.equal(gateway.catalogs.get('remote')[0].sessionId, 'new'); assert.equal(gateway.freshCatalogs.has('remote'), true);
+  } finally {
+    cleanup.resolve(); for (const read of reads) read.resolve({ ok: true, value: { items: [] } });
+    await Promise.all([first.return(), next.return()]);
+  }
+});
+
+test('a status acknowledged after disconnect is reconciled against the list fallback, not just event history', async () => {
+  const { gateway } = fixture(), id = gateway.identities.encode('remote', 'session', 's');
+  const row = { sessionId: 's', running: false, agentAvailable: true };
+  const snapshot = running => [...gateway.events.deliver({ hostId: 'remote', summaries: [{ ...row, sessionId: id, running }] }, owner.signal)];
+  gateway.hosts = async () => []; gateway.catalogs.set('remote', [row]); gateway.status('remote', true);
+  snapshot(false);
+  const notification = gateway.events.notification('remote', { type: 'emit', event: 'api-session/status', args: ['s', true] });
+  const writing = gateway.events.deliver({ hostId: 'remote', notification }, owner.signal);
+  writing.next(); gateway.status('remote', false); writing.next();
+  const fallback = (await gateway.list({}, owner.signal, owner)).value.items.at(-1);
+  const correction = snapshot(true);
+  assert.deepEqual(correction.map(frame => frame.args), fallback.running ? [] : [[id, true]]);
+  assert.deepEqual(snapshot(true), []);
+  assert.deepEqual(snapshot(false).map(frame => frame.args), [[id, false]]);
+  assert.deepEqual(snapshot(false), []);
+});
+
+test('a view commits only written catalog deltas across entire $events generations', { timeout: 3000 }, async () => {
+  const row = sessionId => ({ sessionId, running: false, updatedAt: 1, agentAvailable: true, blank: false });
+  const rows = Array.from({ length: 998 }, (_, i) => row('s' + i));
+  const make = () => {
+    const stop = new AbortController(), events = new StreamQueue();
+    const gateway = new FederatedGateway({ lifetime: stop.signal, hosts: async () => [], local: () => ({
+      async *open(_, __, signal) { yield { type: 'ready', clientId: 'local' }; yield* events.iterate(signal); },
+    }) });
+    const open = async () => {
+      const iterator = gateway.open('$events', { args: {} }, owner.signal, owner)[Symbol.asyncIterator]();
+      assert.equal((await iterator.next()).value.type, 'ready'); return iterator;
+    };
+    const snapshot = async (stream, items) => {
+      gateway.events.publishCatalog('pc', items);
+      events.push({ type: 'emit', event: 'marker', args: [] });
+      const delivered = [];
+      for (;;) {
+        const { value } = await stream.next();
+        if (value.event === 'marker') return delivered;
+        delivered.push([value.event, ...value.args]);
+      }
+    };
+    return { gateway, stop, open, snapshot };
+  };
+  const { gateway, open, stop, snapshot } = make();
+  let stream = await open();
+  try {
+    assert.equal((await snapshot(stream, rows)).length, 998); await stream.return();
+    stream = await open(); assert.deepEqual(await snapshot(stream, structuredClone(rows)), []);
+    const changed = { ...rows[1], running: true, updatedAt: 2, projections: { kind: 'cached', values: { title: 'new title' } } };
+    const edited = [changed, ...rows.slice(2), row('new')];
+    await stream.return(); stream = await open();
+    assert.deepEqual(await snapshot(stream, edited), [
+      ['api-session/removed', 's0'], ['api-session/activity', 's1', 2], ['api-session/status', 's1', true],
+      ['api-session/added', changed], ['api-session/added', row('new')],
+    ]);
+    const extra = [...edited, row('written'), row('failed')];
+    gateway.events.publishCatalog('pc', extra);
+    assert.equal((await stream.next()).value.args[0].sessionId, 'written');
+    assert.equal((await stream.next()).value.args[0].sessionId, 'failed');
+    await stream.return(); // send failed, so for-await closes instead of requesting another frame
+    stream = await open(); assert.deepEqual(await snapshot(stream, extra), [['api-session/added', row('failed')]]);
+    gateway.events.publishCatalog('pc', edited);
+    assert.deepEqual((await stream.next()).value.args, ['written']);
+    const replacement = await open(); await stream.return(); stream = replacement;
+    assert.deepEqual(await snapshot(stream, edited), [['api-session/removed', 'written'], ['api-session/removed', 'failed']]);
+    const nextView = make(), fresh = await nextView.open();
+    try { assert.equal((await nextView.snapshot(fresh, rows)).length, 998); }
+    finally { nextView.stop.abort(); await fresh.return(); }
+  } finally { stop.abort(); await stream.return(); }
+  assert.equal(gateway.events.publishedCatalogs.size, 0); assert.equal(gateway.events.clients.size, 0);
+});
+
+test('live add, activity and removal supersede a stale in-flight list and survive its cached replay', async () => {
+  const { gateway } = fixture(), pending = Promise.withResolvers(), started = Promise.withResolvers();
+  gateway.channels.retain = async () => ({ call: () => { started.resolve(); return pending.promise; } });
+  const loading = gateway.refreshCatalog('remote', { args: {} }, owner); await started.promise;
+  const emit = (event, ...args) => gateway.events.notification('remote', { type: 'emit', event: 'api-session/' + event, args });
+  emit('removed', 'gone'); emit('added', { sessionId: 'new', updatedAt: 4 }); emit('activity', 'new', 6); emit('activity', 'old', 5);
+  pending.resolve({ ok: true, value: { items: [{ sessionId: 'gone' }, { sessionId: 'old', updatedAt: 1 }] } });
+  assert.equal(await loading, true);
+  gateway.hosts = async () => [];
+  const response = await gateway.list({ args: {} }, owner.signal, owner);
+  assert.deepEqual(response.value.items.slice(1), ['old', 'new'].map((key, i) => ({ sessionId: gateway.identities.encode('remote', 'session', key), updatedAt: 5 + i })));
+});
+
 test('offline base Host and failed device discovery cannot block local list or event readiness', { timeout: 1000 }, async () => {
   const { gateway } = fixture('remote');
   gateway.hosts = async () => { throw new Error('DISCOVERY_OFFLINE'); };
@@ -453,12 +626,41 @@ test('live remote status wins over an in-flight catalog and cached replays until
 
     const fresh = list();
     (await snapshots.next()).value.resolve(snapshot(true));
+    assert.deepEqual((await notifications.next()).value, { type: 'emit', event: 'api-session/status', args: [childId, true] });
     assert.equal((await notifications.next()).value.args[0].running, true);
     assert.equal((await fresh).value.items.find(row => row.sessionId === childId).running, true);
   } finally {
     for (const response of pending) response.resolve(snapshot(false));
     stop.abort(); await notifications.return(); await initial?.catch(() => {});
   }
+});
+
+test('a new generation cannot lose a delivered status to cached list fallback or a stale pending read', async () => {
+  const { gateway } = fixture(), id = gateway.identities.encode('remote', 'session', 'same');
+  const events = new StreamQueue(), old = Promise.withResolvers(), started = Promise.withResolvers();
+  let slow = false;
+  gateway.channels.retain = async () => ({
+    async *open(_, __, signal) { yield { type: 'ready', clientId: 'pc' }; yield* events.iterate(signal); },
+    async call() {
+      if (slow) { started.resolve(); return old.promise; }
+      return { ok: true, value: { items: [{ sessionId: 'same', running: false, agentAvailable: true }] } };
+    },
+  });
+  const stop = new AbortController();
+  const stream = gateway.open('$events', {}, stop.signal, owner)[Symbol.asyncIterator]();
+  try {
+    while ((await stream.next()).value.event !== 'api-session/added') {}
+    events.push({ type: 'emit', event: 'api-session/status', args: ['same', true] });
+    events.push({ type: 'emit', event: 'api-session/error', args: ['same', 'marker'] });
+    assert.equal((await stream.next()).value.event, 'api-session/status');
+    assert.equal((await stream.next()).value.event, 'api-session/error');
+    slow = true; const stale = gateway.refreshCatalog('remote', {}, owner); await started.promise;
+    stop.abort(); await stream.return();
+    old.resolve({ ok: true, value: { items: [] } }); assert.equal(await stale, false);
+    gateway.hosts = async () => []; gateway.status('remote', false);
+    const result = await gateway.list({}, owner.signal, owner);
+    assert.equal(result.value.items.find(row => row.sessionId === id).running, true);
+  } finally { old.resolve(); stop.abort(); await stream.return(); }
 });
 
 test('disconnect discards status from the old Host generation and ignores its late catalog reply', { timeout: 1500 }, async () => {
@@ -645,11 +847,11 @@ test('refreshCatalog publishes only incremental deltas across repeated refreshes
       { sessionId: 's3', updatedAt: 30, running: false, blank: true, agentAvailable: true },
     ];
     dropRemote();
-    await waitFor(() => added().length === 4, 1500);
+    await waitFor(() => added().length === 3, 1500);
     await new Promise(resolve => setTimeout(resolve, 60));
-    assert.equal(added().length, 4, 'unchanged s1 must not be re-emitted on reconnect');
-    assert.deepEqual(added().slice(2).map(s => s.sessionId), [s2Id, s3Id]);
-    assert.equal(added()[2].running, false);
+    assert.equal(added().length, 3, 'only the new session needs a summary; status updates the resident session');
+    assert.equal(added()[2].sessionId, s3Id);
+    assert.deepEqual(received.filter(frame => frame.event === 'api-session/status').map(frame => frame.args), [[s2Id, true], [s2Id, false]]);
   } finally {
     stop.abort();
     await pump;

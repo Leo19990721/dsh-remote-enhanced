@@ -8,9 +8,21 @@ export class HostChannels {
     this.runtime = runtime; this.acquire = runtime.withToolRemote.bind(runtime); this.entries = new Map(); this.closed = false;
     Object.assign(this, { connectTimeoutMs, healthIntervalMs, healthTimeoutMs, terminalAdapter, terminalWatchIntervalMs });
     this.lastFailures = new Map();
+    this.teardowns = []; this.teardownCounts = {};
   }
   diagnostics() {
-    return { entries: [...this.entries.values()].map(entry => ({ hostId: entry.hostId, state: entry.stop.signal.aborted ? 'disconnected' : entry.lastHealthAt ? 'connected' : entry.gateway ? 'unverified' : 'connecting', references: entry.references, ageMs: Date.now() - entry.createdAt, lastHealthAt: entry.lastHealthAt || null })), failures: [...this.lastFailures].map(([hostId, value]) => ({ hostId, at: value.at, code: typeof value.code === 'string' && /^[A-Za-z0-9_.:/-]{1,100}$/.test(value.code) ? value.code : 'CONNECT_FAILED', issue: connectionIssue(value) })) };
+    return {
+      entries: [...this.entries.values()].map(entry => ({ hostId: entry.hostId, state: entry.stop.signal.aborted ? 'disconnected' : entry.lastHealthAt ? 'connected' : entry.gateway ? 'unverified' : 'connecting', references: entry.references, ageMs: Date.now() - entry.createdAt, lastHealthAt: entry.lastHealthAt || null })),
+      failures: [...this.lastFailures].map(([hostId, value]) => ({ hostId, at: value.at, code: typeof value.code === 'string' && /^[A-Za-z0-9_.:/-]{1,100}$/.test(value.code) ? value.code : 'CONNECT_FAILED', issue: connectionIssue(value) })),
+      teardowns: [...this.teardowns], teardownCounts: { ...this.teardownCounts },
+    };
+  }
+  stop(entry, reason, error) {
+    if (entry.stop.signal.aborted) return;
+    this.teardowns.push({ at: Date.now(), hostId: entry.hostId, reason });
+    if (this.teardowns.length > 20) this.teardowns.shift();
+    this.teardownCounts[reason] = (this.teardownCounts[reason] || 0) + 1;
+    entry.stop.abort(error);
   }
   async watchHealth(entry) {
     if (!entry.remote?.client?.rpc) return;
@@ -31,7 +43,7 @@ export class HostChannels {
           const timeout = failure?.code === 'HEALTH_TIMEOUT' || failure?.code === 'RPC_TIMEOUT';
           if (timeout && !confirming) { confirming = true; continue; }
           this.lastFailures.set(entry.hostId, { at: Date.now(), code: failure?.code || 'TRANSPORT_FAILED' });
-          entry.stop.abort(failure);
+          this.stop(entry, timeout ? 'health-timeout' : 'health-failed', failure);
           // Releasing a tool lease alone leaves an apparently connected carrier
           // in Remote's native pool. Close only this failed carrier, through its
           // normal close path, so the upstream pool evicts it on onClose.
@@ -82,7 +94,7 @@ export class HostChannels {
         if (entry.gateway || entry.stop.signal.aborted) return;
         const error = Object.assign(new Error('Remote connection did not become ready in time'), { code: 'CONNECT_TIMEOUT' });
         this.lastFailures.set(hostId, { at: Date.now(), code: error.code });
-        ready.reject(error); entry.stop.abort(error); hold.resolve();
+        ready.reject(error); this.stop(entry, 'connect-timeout', error); hold.resolve();
       }, this.connectTimeoutMs); connectTimer.unref?.();
       entry.finished = Promise.resolve().then(() => this.acquire(hostId, entry.stop.signal, async (remote, active) => {
         if (!remote.features.remoteGateway) throw new Error('Harness Gateway unavailable');
@@ -96,23 +108,23 @@ export class HostChannels {
           if (entry.stop.signal.aborted) return;
           const failure = error?.code ? error : Object.assign(new Error('Remote Host disconnected', { cause: error }), { code: 'TRANSPORT_CLOSED' });
           this.lastFailures.set(hostId, { at: Date.now(), code: failure.code });
-          entry.stop.abort(failure); hold.resolve();
+          this.stop(entry, 'remote-close', failure); hold.resolve();
         });
-        const ended = () => { entry.stop.abort(active.reason || new Error('Remote authorization ended')); hold.resolve(); };
+        const ended = () => { this.stop(entry, 'auth-aborted', active.reason || new Error('Remote authorization ended')); hold.resolve(); };
         active.addEventListener('abort', ended, { once: true });
         if (active.aborted) ended();
         clearTimeout(connectTimer);
         ready.resolve();
         const health = this.watchHealth(entry);
-        try { await hold.promise; } finally { entry.stop.abort(); await health; active.removeEventListener('abort', ended); disconnected?.(); }
+        try { await hold.promise; } finally { await health; active.removeEventListener('abort', ended); disconnected?.(); }
       })).catch(error => {
         // Remote can reject its held callback after our own abort. Do not count
         // an ordinary release, or overwrite the health failure that caused it.
         if (!entry.stop.signal.aborted) this.lastFailures.set(hostId, { at: Date.now(), code: error?.code || 'CONNECT_FAILED' });
-        ready.reject(error); entry.stop.abort(error);
+        ready.reject(error); this.stop(entry, 'connect-failed', error);
       }).finally(() => {
         clearTimeout(connectTimer);
-        entry.stop.abort(new Error('Remote Host channel ended'));
+        this.stop(entry, 'remote-close', new Error('Remote Host channel ended'));
         if (this.entries.get(hostId) === entry) this.entries.delete(hostId);
       });
     }
@@ -125,7 +137,7 @@ export class HostChannels {
       entry.references -= 1;
       if (entry.references === 0) {
         entry.hold.resolve();
-        entry.stop.abort(new Error('Remote Host channel released'));
+        this.stop(entry, 'release', new Error('Remote Host channel released'));
         await entry.finished;
       }
     };
@@ -187,7 +199,7 @@ export class HostChannels {
     if (this.closed) return;
     this.closed = true;
     const entries = [...this.entries.values()]; this.entries.clear();
-    for (const entry of entries) { entry.hold.resolve(); entry.stop.abort(new Error('Host channels disposed')); }
+    for (const entry of entries) { entry.hold.resolve(); this.stop(entry, 'dispose', new Error('Host channels disposed')); }
     await Promise.all(entries.map(entry => entry.finished));
   }
 }

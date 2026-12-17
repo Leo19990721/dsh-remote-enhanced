@@ -6,6 +6,36 @@ import { once } from 'node:events';
 import { registerSessionMux } from '../federated-mux.js';
 import { SessionStreams } from '../client-streams.js';
 
+test('mux diagnoses clean close and missing pong, retaining only the last twenty closes', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const stop = new AbortController(), disposers = [], muxDiagnostics = { pingTimeouts: 0, closes: [] };
+  const peer = { principal: { kind: 'owner' }, signal: stop.signal };
+  let route;
+  const ctx = { connection: { admit: () => ({ peer }) }, webServer: { registerUpgrade(value) { route = value; } }, effect(factory) { disposers.push(...factory()); } };
+  registerSessionMux(ctx, { WebSocketServer, muxDiagnostics }, () => ({ stop: new AbortController() }), stop.signal);
+  const server = createServer(); server.on('upgrade', route.handler);
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  try {
+    for (let index = 0; index < 21; index++) {
+      const socket = new WebSocket('ws://127.0.0.1:' + server.address().port + '/', { autoPong: false });
+      await once(socket, 'open'); const closed = once(socket, 'close');
+      if (index === 20) {
+        t.mock.timers.tick(15000); assert.equal(muxDiagnostics.pingTimeouts, 0);
+        t.mock.timers.tick(15000);
+      } else socket.close(1000, index === 19 ? 'View closed' : 'private-text-' + index);
+      await closed;
+    }
+  } finally {
+    stop.abort(); for (const dispose of disposers.reverse()) await dispose?.();
+    await new Promise(resolve => server.close(resolve));
+  }
+  assert.equal(muxDiagnostics.pingTimeouts, 1);
+  assert.equal(muxDiagnostics.closes.length, 20);
+  assert.equal(muxDiagnostics.closes[0].reason, 'other');
+  assert.doesNotMatch(JSON.stringify(muxDiagnostics), /private-text/);
+  assert.deepEqual(muxDiagnostics.closes.slice(-2).map(({ code, reason, wasClean }) => [code, reason, wasClean]), [[1000, 'View closed', true], [1006, '', false]]);
+});
+
 test('WebServer-admitted mux peers are never reauthenticated or swapped for an owner', () => {
   const stop = new AbortController(), seen = [];
   const owner = { principal: { kind: 'owner' }, signal: stop.signal };

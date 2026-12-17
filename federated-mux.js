@@ -1,10 +1,12 @@
 import { StreamInput } from './federated-input.js';
+import { abortable } from './federated-streams.js';
 import { ownerAdmission } from './owner-route.js';
 
 // Plugin-owned owner-authenticated multiplexed socket. All native Session
 // streams share it; a logical cancellation never closes its sibling streams.
 export function registerSessionMux(ctx, options, viewOf, lifetime) {
   const server = new options.WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024, perMessageDeflate: false });
+  const { muxDiagnostics } = options;
   const sockets = new Set(), tasks = new Set();
   const route = { path: '/dsh-session-hosts/mux', auth: 'required', handler(request, socket, head, admittedPeer) {
     const admission = ownerAdmission(ctx.connection, request, admittedPeer);
@@ -19,15 +21,25 @@ export function registerSessionMux(ctx, options, viewOf, lifetime) {
       const signal = AbortSignal.any([stop.signal, peer.signal, lifetime, view.stop.signal]);
       const terminate = () => websocket.terminate(); signal.addEventListener('abort', terminate, { once: true });
       const heartbeat = setInterval(() => {
-        if (websocket.waiting) { websocket.terminate(); return; }
+        if (websocket.waiting) {
+          clearInterval(heartbeat);
+          if (muxDiagnostics) muxDiagnostics.pingTimeouts++;
+          websocket.terminate(); return;
+        }
         websocket.waiting = true; websocket.ping();
       }, 15000); heartbeat.unref();
       websocket.on('pong', () => { websocket.waiting = false; });
       websocket.on('error', terminate);
-      websocket.once('close', () => {
+      // ws exposes wasClean on its public CloseEvent, not EventEmitter's tuple.
+      websocket.addEventListener('close', ({ code, reason, wasClean }) => {
+        if (muxDiagnostics) {
+          const known = ['', 'View closed', 'Invalid stream frame', 'Invalid Session stream'];
+          muxDiagnostics.closes.push({ at: Date.now(), code, reason: known.includes(reason) ? reason : 'other', wasClean });
+          if (muxDiagnostics.closes.length > 20) muxDiagnostics.closes.shift();
+        }
         clearInterval(heartbeat); signal.removeEventListener('abort', terminate);
         sockets.delete(websocket); view.sockets--; view.touched = Date.now(); stop.abort();
-      });
+      }, { once: true });
       websocket.on('message', (bytes, binary) => {
         let frame;
         try {
@@ -76,8 +88,6 @@ export function registerSessionMux(ctx, options, viewOf, lifetime) {
     yield ctx.webServer.registerUpgrade(route);
   }, 'remote-workspaces: multiplexed native Session streams');
 }
-async function write(socket, frame, signal) {
-  signal.throwIfAborted();
-  await new Promise((resolve, reject) => socket.send(JSON.stringify(frame), error => error ? reject(error) : resolve()));
-  signal.throwIfAborted();
+function write(socket, frame, signal) {
+  return abortable(signal, () => new Promise((resolve, reject) => socket.send(JSON.stringify(frame), error => error ? reject(error) : resolve())));
 }

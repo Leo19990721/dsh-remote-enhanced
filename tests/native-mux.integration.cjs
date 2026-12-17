@@ -136,7 +136,7 @@ const { once } = require('node:events');
   const base = 'http://127.0.0.1:' + server.address().port + '/';
   const ctx = new Context(); const fibers = [];
   const keepAlive = setInterval(() => {}, 1000);
-  let carrier, undoModels, clientEntry;
+  let carrier, undoModels, clientEntry, activeMux;
   const store = { createSnapshotStore(initial) { let value = initial; const listeners = new Set(); return { getSnapshot: () => value, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); }, set(next) { value = next; for (const fn of listeners) fn(); }, update(fn) { const next = { ...value }; fn(next); this.set(next); } }; }, notifySubscribers(listeners) { for (const fn of [...listeners]) fn(); } };
   function browserModule(name, modules) {
     let factory;
@@ -156,7 +156,11 @@ const { once } = require('node:events');
     while (!predicate()) { if (Date.now() > until) throw new Error('Native mux acceptance timed out: ' + phase); await new Promise(resolve => setTimeout(resolve, 5)); }
   };
   try {
-    const setup = ctx.plugin({ apply(scope) { connection.installConnection(scope, { interactions: 'answer', transport: { fetch: (url, init) => fetch(new URL(url, base), init), streamBaseUrl: base, createWebSocket(url) { sockets.push(url); return new WebSocket(url); } } }); new TypertRegistry(scope); scope.provide('fileUpload', {}); } }); fibers.push(setup); await setup.inertia; assert.equal(setup.state, 2);
+    const setup = ctx.plugin({ apply(scope) { connection.installConnection(scope, { interactions: 'answer', transport: { fetch: (url, init) => fetch(new URL(url, base), init), streamBaseUrl: base, createWebSocket(url) {
+      sockets.push(url); const socket = new WebSocket(url);
+      if (url.includes('/dsh-session-hosts/mux')) activeMux = socket;
+      return socket;
+    } } }); new TypertRegistry(scope); scope.provide('fileUpload', {}); } }); fibers.push(setup); await setup.inertia; assert.equal(setup.state, 2);
     const apiFiber = ctx.plugin(api); fibers.push(apiFiber); await apiFiber.inertia;
     for (const remote of remotes) await ctx.get('remote').$mount(remote);
     const sessionFiber = ctx.plugin(browserModule('@deepseek-ai/dsh-api-session-controller', modules)); fibers.push(sessionFiber); await sessionFiber.inertia; assert.equal(sessionFiber.state, 2);
@@ -287,6 +291,20 @@ const { once } = require('node:events');
     assert.equal(catalogState.catalogReady, true); assert.equal(catalogState.rows, 2);
     assert.equal(catalogState.eventReady, true);
     assert.doesNotMatch(JSON.stringify(inspectViews()), /Late remote Session|sessionId|viewId|\"late\"/);
+    phase = 'same-view reconnect restores cached titles without replaying remote added events';
+    const replayed = [], beforeReset = resets, beforeEvents = eventsCount();
+    const offAdded = ctx.get('remote').$on('api-session/added', row => replayed.push(row.sessionId));
+    const beforeView = sockets.filter(url => url.includes('/dsh-session-hosts/mux')).at(-1);
+    activeMux.terminate();
+    await wait(() => resets > beforeReset && eventsCount() > beforeEvents);
+    await sessions.refresh();
+    await wait(() => sessions.list.getSnapshot().byId.late?.displayTitle === 'Late remote Session');
+    phase = 'both selectors routable after same-view reconnect';
+    await wait(routable);
+    assert.equal(sockets.filter(url => url.includes('/dsh-session-hosts/mux')).at(-1), beforeView);
+    assert.deepEqual(replayed, []);
+    offAdded();
+    console.log('PASS same-view reset retained remote sessions and restored cached titles with zero duplicate additions');
     phase = 'idle browser view eviction and native reconnect';
     await wait(routable);
     const names = state => state.groups[0].models[0].name;

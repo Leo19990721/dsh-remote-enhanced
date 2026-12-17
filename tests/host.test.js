@@ -101,7 +101,11 @@ test('Remote 0.6.10 mounts the Session attach endpoint via dsHarnessRemoteClient
   assert.equal(after.local.versionStatus, 'mismatch');
   assert.equal(after.local.state, 'warn');
   assert.equal(after.local.checks.find(row => row.id === 'remoteVersion').actual, '0.6.11');
-  assert.deepEqual((await tool.execute({ action: 'diagnostics' }, { signal })).installation, after.local);
+  const diagnostics = await tool.execute({ action: 'diagnostics' }, { signal });
+  assert.deepEqual(diagnostics.installation, after.local);
+  assert.deepEqual(diagnostics.mux, { pingTimeouts: 0, closes: [] });
+  assert.deepEqual(diagnostics.teardowns, []);
+  assert.deepEqual(diagnostics.teardownCounts, {});
   await writeFile(enhanced, JSON.stringify({ name: manifest.name, version: 'invalid\nprivate' }));
   const unknown = (await tool.execute({ action: 'diagnostics' }, { signal })).installation;
   assert.equal(unknown.versionStatus, 'unknown');

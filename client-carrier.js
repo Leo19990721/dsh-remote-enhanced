@@ -1,4 +1,46 @@
-import { SessionStreams } from './client-streams.js';
+import { SessionStreams, waitForSignal } from './client-streams.js';
+
+// Only in-flight reads are shared. The last cancelled waiter removes the
+// entry synchronously, before a new generation can join a dying request.
+function sharedReads(limit) {
+  const flights = new Map(), queue = new Set();
+  let running = 0;
+  function drain() {
+    for (const job of queue) {
+      if (running >= limit) break;
+      queue.delete(job); running++;
+      const finish = (method, value) => {
+        if (flights.get(job.key) === job) flights.delete(job.key);
+        for (const waiter of job.waiters) {
+          waiter.signal.removeEventListener('abort', waiter.abort);
+          waiter[method](value);
+        }
+        running--; drain();
+      };
+      const signal = job.stop.signal;
+      void waitForSignal(job.run(signal), signal).then(value => finish('resolve', value), error => finish('reject', error));
+    }
+  }
+  return (key, signal, run) => {
+    signal.throwIfAborted();
+    let job = flights.get(key);
+    if (!job) {
+      job = { key, run, stop: new AbortController(), waiters: new Set() };
+      flights.set(key, job); queue.add(job);
+    }
+    return new Promise((resolve, reject) => {
+      const abort = () => {
+        job.waiters.delete(waiter); reject(signal.reason);
+        if (job.waiters.size) return;
+        flights.delete(key); queue.delete(job); job.stop.abort(signal.reason);
+      };
+      const waiter = { resolve, reject, signal, abort };
+      job.waiters.add(waiter);
+      signal.addEventListener('abort', abort, { once: true });
+      drain();
+    });
+  };
+}
 
 // Keep one dispatch point while other clients are still free to assign their
 // carrier. Use the Cordis service itself: successive ctx.fileUpload/post reads
@@ -93,17 +135,27 @@ export async function installSessionCarrier(ctx, { fetch: send = globalThis.fetc
     }
     return renewal;
   }
+  const generation = () => connection.generation?.getSnapshot()?.id;
   async function viewCall(action, payload, requestSignal = active) {
-    const previous = viewId;
-    let result = await rpc(action, { ...payload, viewId: previous }, requestSignal);
+    let dispatched = viewId;
+    let result = await rpc(action, { ...payload, viewId: dispatched }, requestSignal);
     // An explicit pre-dispatch view rejection proves no operation was admitted.
     // A timeout or lost response is never replayed, including prompt/cancel.
-    if (expired(result)) { await renew(previous); requestSignal.throwIfAborted(); result = await rpc(action, { ...payload, viewId }, requestSignal); }
-    return result;
+    if (expired(result)) {
+      requestSignal.throwIfAborted();
+      await waitForSignal(renew(dispatched), requestSignal);
+      requestSignal.throwIfAborted();
+      dispatched = viewId;
+      result = await rpc(action, { ...payload, viewId: dispatched }, requestSignal);
+    }
+    return action === 'call' && payload.endpoint === 'session/projections' ? { dispatched, result } : result;
   }
-  async function ensureView(requestSignal) {
-    const result = await viewCall('ping', {}, requestSignal);
-    if (!result.ok) throw Object.assign(new Error(result.error.message), result.error);
+  const ping = sharedReads(1), projections = sharedReads(4);
+  function ensureView(requestSignal) {
+    return ping(viewId, requestSignal, async signal => {
+      const result = await viewCall('ping', {}, signal);
+      if (!result.ok) throw Object.assign(new Error(result.error.message), result.error);
+    });
   }
   const identityFields = new Set(['sessionId', 'agentId', 'workspaceId', 'workspaceFileScopeId', 'parentSessionId', 'childSessionId', 'parentSession', 'beforeSessionId', 'beforeWorkspaceId', 'sessionIds', 'workspaceIds']);
   function hasSessionIdentity(payload) {
@@ -136,7 +188,20 @@ export async function installSessionCarrier(ctx, { fetch: send = globalThis.fetc
   const wrappedCall = async (channel, endpoint, payload, requestSignal) => {
     if (!federated(channel, endpoint, payload)) return originalCall.call(connection.rpc, channel, endpoint, payload, requestSignal);
     try {
-      const result = await viewCall('call', { endpoint, payload }, AbortSignal.any([active, ...requestSignal ? [requestSignal] : []]));
+      const signal = AbortSignal.any([active, ...requestSignal ? [requestSignal] : []]);
+      const call = current => viewCall('call', { endpoint, payload }, current);
+      let result;
+      if (endpoint === 'session/projections') {
+        // generation.subscribe starts reads before connection/reset can run.
+        // Check again after the shared wait, including an explicit renewal.
+        const id = generation();
+        const read = await projections(JSON.stringify([viewId, id, payload]), signal, call);
+        signal.throwIfAborted();
+        if (read.dispatched !== viewId || id !== generation()) {
+          throw Object.assign(new Error('Session projection generation changed'), { code: 'session-hosts/stale-projection', details: {}, isDSHRemoteError: true });
+        }
+        result = read.result;
+      } else result = await call(signal);
       return result.ok ? result : { ...result, error: localized(result.error) };
     } catch (error) { throw localized(error); }
   };

@@ -4,6 +4,7 @@ import { FederatedGateway } from './federated-gateway.js';
 import { rpcResponse, projectBinary } from './rpc-binary.js';
 import { uploadForSession } from './federated-uploads.js';
 import { registerSessionMux } from './federated-mux.js';
+import { abortable } from './federated-streams.js';
 import { SessionPreviews } from './federated-previews.js';
 import { sessionMedia } from './federated-media.js';
 import { ownerAdmission } from './owner-route.js';
@@ -70,7 +71,8 @@ export function registerFederatedRoute(ctx, options) {
     if (message?.type !== 'client-request' || typeof message.rpcId !== 'string' || message.method !== endpoint) { response.writeHead(400); response.end(); return; }
     const stop = new AbortController(), signal = AbortSignal.any([stop.signal, peer.signal, lifetime.signal]);
     const closed = () => { stop.abort(); };
-    response.once('close', closed);
+    response.once('close', closed); response.once('error', closed);
+    let streamSignal;
     try {
       const args = message.payload || {};
       let result;
@@ -110,6 +112,7 @@ export function registerFederatedRoute(ctx, options) {
           }
           else {
             if (options.descriptor(args.endpoint)?.uplink) throw new Error('DUPLEX_STREAM_UNAVAILABLE');
+            streamSignal = active;
             response.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
             for await (const value of args.endpoint === '$previewFiles' ? view.previews.fileActions(args.payload?.leaseId, active) : view.gateway.open(args.endpoint, args.payload, active, peer)) {
               await send(response, { type: 'item', value }, active);
@@ -125,11 +128,14 @@ export function registerFederatedRoute(ctx, options) {
         response.end();
       }
     } catch (error) {
-      if (signal.aborted || response.destroyed) return;
+      if (signal.aborted || streamSignal?.aborted || response.destroyed) { response.destroy(); return; }
       const result = { ok: false, error: failure(error) };
-      if (response.headersSent) { await send(response, { type: 'error', error: result.error }, signal); response.end(); }
+      if (response.headersSent) {
+        try { await send(response, { type: 'error', error: result.error }, streamSignal || signal); response.end(); }
+        catch { response.destroy(); }
+      }
       else { response.writeHead(200, { 'Content-Type': 'application/json' }); response.end(JSON.stringify({ type: 'server-response', rpcId: message.rpcId, result })); }
-    } finally { response.removeListener('close', closed); }
+    } finally { response.removeListener('close', closed); response.removeListener('error', closed); }
   } };
   ctx.effect(function* () {
     const sweep = setInterval(() => {
@@ -165,9 +171,8 @@ async function readMessage(request) {
   }
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
-async function send(response, value, signal) {
-  signal.throwIfAborted();
-  if (!response.write(JSON.stringify(value) + '\n')) await once(response, 'drain', { signal });
+function send(response, value, signal) {
+  return abortable(signal, () => new Promise((resolve, reject) => response.write(JSON.stringify(value) + '\n', error => error ? reject(error) : resolve())));
 }
 function failure(error) {
   return { code: typeof error?.code === 'string' ? error.code : 'session-hosts/unavailable', message: String(error?.message || 'Session connection unavailable').slice(0, 500), details: error?.details && typeof error.details === 'object' ? error.details : {} };

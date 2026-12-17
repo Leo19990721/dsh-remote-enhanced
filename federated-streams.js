@@ -17,6 +17,21 @@ export class StreamQueue {
   }
 }
 
+// Some native operations (socket writes, device identity lookup) don't take
+// cancellation. Stop waiting without leaving an unobserved late rejection.
+export async function abortable(signal, run) {
+  signal.throwIfAborted();
+  const { promise, resolve, reject } = Promise.withResolvers();
+  const abort = () => reject(signal.reason);
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    try { Promise.resolve(run()).then(resolve, reject); } catch (error) { reject(error); }
+    const value = await promise;
+    signal.throwIfAborted();
+    return value;
+  } finally { signal.removeEventListener('abort', abort); }
+}
+
 export async function* combineBaselines(participants, endpoint, payload, signal, { map, merge, changed = () => {}, failed = () => {} }) {
   const stop = new AbortController(), active = AbortSignal.any([signal, stop.signal]);
   const queue = new StreamQueue(), states = new Map(), joined = [], tasks = []; let published = false;

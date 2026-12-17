@@ -10,7 +10,7 @@ import { resolveRemoteQuotaPort } from './federated-quota.js';
 export const inject = ['connection', 'webServer', 'workspaceRegistry', 'sessionController', 'remoteAccess', REMOTE_CLIENT_SERVICE, 'tools', 'typert', 'fileUploads', 'commands', 'subagents'];
 export const RPC_CHANNEL = '/dsh-remote-workspaces';
 // Stamped by build-client.mjs. Keep this in the Host entry, not a cached dependency.
-export const RUNTIME_VERSION = '0.1.22';
+export const RUNTIME_VERSION = '0.1.23';
 export async function apply(ctx, config = {}) {
   const remoteQuotaPort = resolveRemoteQuotaPort(config.remoteQuotaPort);
   await assertInstallation(ctx, RUNTIME_VERSION);
@@ -18,18 +18,18 @@ export async function apply(ctx, config = {}) {
   const federation = createFederatedRuntime(ctx);
   ctx.effect(() => () => federation.dispose(), 'remote-workspaces: independent Host connections');
   const readRemote = createRemoteReader(federation.channels);
-  const previewFailures = [];
+  const previewFailures = [], muxDiagnostics = { pingTimeouts: 0, closes: [] };
   const resources = { ...federation, createPreview: loadLoopbackPreview({ onFailure: value => {
     previewFailures.push({ at: Date.now(), ...value }); if (previewFailures.length > 8) previewFailures.shift();
   } }) };
-  const views = registerFederatedRoute(ctx, { ...resources, filePreviewTargets: config.filePreviewTargets, remoteQuotaPort, WebSocketServer: loadWebSocketServer() });
+  const views = registerFederatedRoute(ctx, { ...resources, muxDiagnostics, filePreviewTargets: config.filePreviewTargets, remoteQuotaPort, WebSocketServer: loadWebSocketServer() });
   const catalog = new UnifiedCatalog(ctx, { readRemote });
   const lifetime = new AbortController();
   ctx.effect(() => () => lifetime.abort(), 'remote-workspaces: lifetime');
   async function operate(action, args, signal, peer = ctx.connection.browserPeer) {
     signal = AbortSignal.any([signal, ...peer?.signal ? [peer.signal] : [], lifetime.signal, AbortSignal.timeout(120000)]);
     if (action === 'selfCheck') return selfCheck(ctx, federation, args, signal, RUNTIME_VERSION);
-    if (action === 'diagnostics') return { installation: await installationHealth(ctx, RUNTIME_VERSION), ...federation.diagnostics(), filePreviewTargetCount: config.filePreviewTargets?.length || 0, views: views(), previewFailures: [...previewFailures] };
+    if (action === 'diagnostics') return { installation: await installationHealth(ctx, RUNTIME_VERSION), ...federation.diagnostics(), mux: { pingTimeouts: muxDiagnostics.pingTimeouts, closes: [...muxDiagnostics.closes] }, filePreviewTargetCount: config.filePreviewTargets?.length || 0, views: views(), previewFailures: [...previewFailures] };
     if (action === 'resourceCheck') return checkSessionResources(resources, args, signal, peer);
     return catalog.run(action, args, signal);
   }
