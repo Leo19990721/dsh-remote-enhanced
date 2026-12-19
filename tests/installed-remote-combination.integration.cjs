@@ -236,10 +236,31 @@ function createLoopbackHandler(allowedPorts) {
     let refuseNextWrite = false;
     const remoteFileBytes = Buffer.from('remote-binary-content-0123456789');
     let historyTitle = 'First';
+    const taskRows = [
+      ['turn/start', { turn: 7 }],
+      ['user/message', { role: 'user', source: { kind: 'user' } }],
+      ['assistant/message', { turn: 7, message: { role: 'assistant', content: [{ type: 'text', text: 'seven' }] } }],
+      ['turn/end', { turn: 7, reason: { kind: 'completed' } }],
+      ['turn/start', { turn: 8 }],
+    ].map(([type, data], seq) => ({ type: 'event', event: { type, seq, data, ...(type.endsWith('/message') ? { surfaceOp: 'append' } : {}) } }));
+    let taskProbe = false;
     const hostGateway = {
       supportsCarrier: true,
       failure: error => ({ code: error?.code || 'internal', message: error?.message || 'failed', details: {} }),
       async dispatch(endpoint, payload) {
+        if (endpoint === 'session/prompt' && taskProbe) {
+          // In-memory Host only. Mirror the native SessionController's mapping.
+          const request = payload.args.request;
+          assert.equal(request.mode, 'queue');
+          assert.equal(request.sessionId, remoteSessionUuid);
+          taskRows[1].event.data.source.rpcId = request.requestId;
+          return { ok: true, value: { accepted: true } };
+        }
+        if (endpoint === 'session/events' && taskProbe) {
+          assert.equal(payload.args.request.throughSeq, 4);
+          assert.equal(payload.args.request.beforeSeq, 2);
+          return { ok: true, value: { cursor: 4, records: taskRows.slice(0, 2), hasMore: false } };
+        }
         if (endpoint === 'session/list') {
           return {
             ok: true,
@@ -286,6 +307,16 @@ function createLoopbackHandler(allowedPorts) {
       },
       async open(endpoint, payload, signal, uplink) {
         if (endpoint === 'session/follow') return (async function* () {
+          if (taskProbe === 'live') {
+            const pending = taskRows[1].event.data;
+            yield { type: 'snapshot', header: { id: remoteSessionUuid }, cursor: -1, records: [], hasMore: false, projections: { asOfSeq: -1, values: { inbox: { 'next-turn': [pending] } } } };
+            yield* taskRows;
+            return;
+          }
+          if (taskProbe) {
+            yield { type: 'snapshot', header: { id: remoteSessionUuid }, cursor: 4, records: taskRows.slice(2), hasMore: true, projections: { asOfSeq: 4, values: {} } };
+            return;
+          }
           yield { type: 'snapshot', header: { id: remoteSessionUuid }, cursor: -1, records: [], hasMore: false, projections: { asOfSeq: -1, values: { title: historyTitle } }, assistantStream: { revision: 0 } };
           yield { type: 'assistant-stream', frame: { revision: 1 } };
           if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
@@ -452,6 +483,23 @@ function createLoopbackHandler(allowedPorts) {
       assert.equal(snapshot.computers[1].workspaces[0].workspaceId, 'w-remote');
       assert.equal(snapshot.computers[1].sessions[0].title, 'Remote Session');
       assert.equal(realClientRuntime.gatewaySwitch.status().mode, 'local');
+
+      const { taskResultTool } = await loadCandidate('federated-task-result.js');
+      const task = taskResultTool({ get: strictCtx.get, tools: { get: name => ['remote_read_session', 'remote_wait_sessions'].includes(name) } }, federation.channels, peer.signal);
+      taskProbe = true;
+      try {
+        const target = { hostId: 'host-remote', backend: 'harness', workspaceId: 'w-remote', sessionId: remoteSessionUuid };
+        const receipt = await realClientRuntime.runSessionTool('remote_send_message', { ...target, operationId: 'offline_fixture_123', message: 'synthetic' }, peer.signal);
+        assert.equal(receipt.status, 'accepted');
+        assert.ok(receipt.requestId && receipt.requestId !== receipt.operationId);
+        assert.equal(taskRows[1].event.data.source.rpcId, receipt.requestId);
+        const answer = await task.execute({ ...target, requestId: receipt.requestId }, { signal: peer.signal, agent: {} });
+        assert.deepEqual(answer, { status: 'ended', turn: 7, reason: 'completed', text: 'seven', endSeq: 3, nextSeq: 3 });
+        taskProbe = 'live';
+        const live = await task.execute({ ...target, requestId: receipt.requestId, timeoutMs: 2000 }, { signal: peer.signal, agent: {} });
+        assert.deepEqual(live, answer);
+      } finally { taskProbe = false; }
+      console.log('PASS synthetic Remote send receipt, paged history and live queued wait with a subsequent turn');
 
       const checked = await selfCheck(strictCtx, federation, { hostId: 'host-remote' }, peer.signal, RUNTIME_VERSION);
       assert.equal(checked.hosts[0].checks.find(c => c.id === 'connection').state, 'pass');

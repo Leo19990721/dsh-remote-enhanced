@@ -5,12 +5,13 @@ import { createFederatedRuntime } from './federated-runtime.js';
 import { registerFederatedRoute } from './federated-route.js';
 import { checkSessionResources } from './federated-resource-check.js';
 import { registerChildControl } from './federated-child-control.js';
+import { taskResultTool } from './federated-task-result.js';
 import { assertInstallation, installationHealth, selfCheck } from './federated-health.js';
 import { resolveRemoteQuotaPort } from './federated-quota.js';
 export const inject = ['connection', 'webServer', 'workspaceRegistry', 'sessionController', 'remoteAccess', REMOTE_CLIENT_SERVICE, 'tools', 'typert', 'fileUploads', 'commands', 'subagents'];
 export const RPC_CHANNEL = '/dsh-remote-workspaces';
 // Stamped by build-client.mjs. Keep this in the Host entry, not a cached dependency.
-export const RUNTIME_VERSION = '0.1.23';
+export const RUNTIME_VERSION = '0.1.24';
 export async function apply(ctx, config = {}) {
   const remoteQuotaPort = resolveRemoteQuotaPort(config.remoteQuotaPort);
   await assertInstallation(ctx, RUNTIME_VERSION);
@@ -38,6 +39,7 @@ export async function apply(ctx, config = {}) {
     try { return { ok: true, value: await operate(endpoint, args, signal, peer) }; }
     catch (error) { return { ok: false, error: { code: error instanceof CatalogError ? error.code : 'REMOTE_WORKSPACES_FAILED', message: String(error.message || 'Remote request failed.').slice(0, 200), details: {} } }; }
   });
+  ctx.tools.register(taskResultTool(ctx, federation.channels, lifetime.signal));
   ctx.tools.register({
     name: 'remote_workspaces',
     description: 'Read local and authorized remote DSH workspace/session metadata, self-check installed versions and one optional Host connection, or check Session resource access without changing the global UI target. selfCheck without hostId lists metadata only; with hostId probes that authorized Host once; optional existing sessionId checks child-Stop command availability without executing it. resourceCheck returns file type/size or directory count and localhost authorization/status/completion/byte counts; drains the preview response under a 64 MiB/15 s bound, discards its bytes, and never returns file contents, HTTP bodies or header values. No messages, session creation or task interruption. hostId: "local" is for read-only local workspace/session metadata discovery only—never pass "local" to remote_* tools (remote_send_message, remote_read_session, remote_wait_sessions, remote_interrupt_session, etc.). To operate on sibling sessions on this same machine, use local_* cross-session tools (local_list_sessions, local_read_session, local_create_session, local_send_message, local_wait_sessions, local_interrupt_session, local_get_operation); for this session\'s own subagent tree, continue using send_message.',

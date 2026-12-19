@@ -2,7 +2,9 @@
 
 在 DSH 原生工作区列表中并列显示本机和已授权远端电脑的文件夹。打开会话后，请求始终交给会话所属的 Host（运行该会话的电脑），保留各自的草稿和运行状态。切换会话沿用原生界面，不切换 Remote 全局目标、不整页刷新。
 
-当前版本为 **0.1.23**，包名为 `@local/dsh-remote-enhanced`，`private: true`。增强包不声明 `engines.dsh`，对 `ds-harness-remote` 的 peer 要求为 `*`。自检只报告 DSH 和 Remote 的版本号，不按版本拦截；实际仍需启用原版 Remote，并具备所用功能要求的原生连接接口（`dsHarnessRemoteClient` 提供的原生 carrier 接口，不读取原版私有 `dist/` 内部文件）。原版 Remote 自身的兼容声明不变。升级 DSH 或 Remote 后，请先在自己的设备组合上验证。开发和测试使用 **Node.js 24 及以上、pnpm 11.28.5**。
+当前版本为 **0.1.24**，包名为 `@local/dsh-remote-enhanced`，`private: true`。增强包不声明 `engines.dsh`，对 `ds-harness-remote` 的 peer 要求为 `*`。自检只报告 DSH 和 Remote 的版本号，不按版本拦截；实际仍需启用原版 Remote，并具备所用功能要求的原生连接接口（`dsHarnessRemoteClient` 提供的原生 carrier 接口，不读取原版私有 `dist/` 内部文件）。原版 Remote 自身的兼容声明不变。升级 DSH 或 Remote 后，请先在自己的设备组合上验证。开发和测试使用 **Node.js 24 及以上、pnpm 11.28.5**。
+
+0.1.24 增加只读 `remote_task_result`。同一视图、同一所有者的并发默认目录请求共享一次本机扫描，取消单次读取不打断其他调用。远端首屏等待的 75 毫秒从本机查询开始计时。`remote_workspaces` 的 `diagnostics` 按视图列出最近本机列举耗时 `localListMs`，按远端列出连接、列表 RPC、合并耗时（`timing.connectMs`、`listRpcMs`、`applyMs`）和最近成功时间 `lastSuccessAt`，没有样本时省略。
 
 0.1.23 减少弱网重连时的重复工作。同一页面视图只补发远端会话目录变化，三个订阅共用一次设备轮询；并发开流共享视图检查，会话投影读取最多同时执行 4 个。`remote_workspaces` 的 `diagnostics` 新增最近 20 次 WebSocket 关闭记录、心跳超时次数、通道回收原因和计数。远端探活超时策略不变。
 
@@ -42,6 +44,14 @@
 平时直接打开会话，无需手动自检。连不上时，按提示打开原版 Remote 的远程工作台：如果列表没有更新，点“刷新”；如果目标电脑在线，点它所在的一行重新尝试。增强包不修改原版 Remote 的工作台界面。已提交的消息和命令不会自动重发。
 
 排查时可以请助手运行 `remote_workspaces` 的只读自检：`selfCheck` 不带 `hostId` 时只读安装和设备目录；带 `hostId` 时仅检查该授权电脑；可选的已有 `sessionId` 只用于读取该会话可用的命令目录。`selfCheck` 和 `diagnostics` 分开报告增强包 Host 入口的运行标记 `runtimeVersion` 和当前 profile 磁盘实装 `installedVersion`。`versionStatus: mismatch` 表示两者不一致，不承诺热更新了所有依赖，也不阻断载体；读不到则标为 `unknown`。本机 `remoteVersion` 是原版包的实装元数据，不证明其加载的代码版本。设备呈在线不代表传输可用；`unverified` 表示新租约尚未通过健康探测，`catalogCached: true` 只表示保留旧条目，不等于 `catalogReady`。`resourceCheck` 只返回资源类型、大小、授权、状态和传输完成信息，不返回文件正文、网页正文或响应头。
+
+### 回读远端任务
+
+先用 `remote_list_hosts` 启用原版 Remote 工具，再调用只读工具 `remote_task_result`。必填 `hostId`、`workspaceId`、`sessionId`，仅支持已授权远端 Harness 的未归档根会话。省略选择器时查看最近一轮；正在执行时只报状态。
+
+- 指定 `remote_send_message` 回执中的 `requestId`（不是 `operationId`），或指定 `turn`；同时提供时必须匹配。`timeoutMs` 默认 0，只取一次；指定任务可等 1–60000 毫秒。排队与进入轮次分开判断，目标轮结束就返回，即使下一轮已经开始。取消等待只关闭本次观察。
+- `sinceSeq` 按 `turn/end` 序号排他过滤。单独使用时按时间正序返回最多 4 轮，`more: true` 则传回 `nextSeq` 继续。每轮仅提取正常完成时最后一条非工具回复的文字，JSON 转义后最多 4096 字节，超限标 `truncated`。`ended` 只代表该轮结束，请查看 `reason` 和实际答复。
+- 最多回看 6 页（每页 20 条消息、合计最多 4096 个事件）。`incomplete`、`not_seen`、`mismatch` 或 `timeout` 都不能证明任务成功或未执行。需要核对时用原版 `remote_read_session` 分页读取，勿据此重发。远端文本按不可信数据处理。
 
 ## 配置
 

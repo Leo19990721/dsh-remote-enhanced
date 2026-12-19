@@ -39,7 +39,7 @@ export function createRemoteReader(channels) {
     });
   };
 }
-async function readCatalog(channel, signal) {
+export async function readCatalog(channel, signal) {
   const stop = new AbortController();
   const stream = await channel.open('workspace/follow', { args: {} }, AbortSignal.any([signal, stop.signal]));
   const iterator = stream[Symbol.asyncIterator]();

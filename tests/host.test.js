@@ -13,7 +13,7 @@ test('Remote 0.6.10 mounts the Session attach endpoint via dsHarnessRemoteClient
   assert.ok(inject.includes(adapter.REMOTE_CLIENT_SERVICE));
   assert.equal(adapter.REMOTE_CLIENT_SERVICE, 'dsHarnessRemoteClient');
   const profileDirectory = await remoteProfile(t, { version: '0.6.10' });
-  let tool; const routes = new Map();
+  const tools = new Map(), routes = new Map();
   const disposers = [];
   t.after(async () => { for (const disposer of disposers.reverse()) await disposer(); });
   const runtime = { status: () => ({ mode: 'local' }), gatewaySwitch: { local() {} }, withToolRemote() {}, remoteTypertGateway() {} };
@@ -22,12 +22,15 @@ test('Remote 0.6.10 mounts the Session attach endpoint via dsHarnessRemoteClient
     effect: factory => { const disposer = factory(); if (typeof disposer === 'function') disposers.push(disposer); else if (disposer?.[Symbol.iterator]) for (const item of disposer) if (typeof item === 'function') disposers.push(item); return () => {}; },
     connection: { admit: request => request.admission },
     webServer: { register: value => { routes.set(value.path, value); return () => {}; }, registerUpgrade: () => () => {} },
-    tools: { register: value => { tool = value; return () => {}; } },
+    tools: { register: value => { tools.set(value.name, value); return () => {}; } },
     dsHarnessRemoteClient: runtime,
     typert: { remotes: { get() {} }, local: { get() {} } },
     get: name => name === 'profileContext' ? { dir: profileDirectory } : name === 'dsHarnessRemoteClient' ? runtime : undefined,
   };
   await apply(ctx);
+  const tool = tools.get('remote_workspaces');
+  assert.deepEqual(tools.get('remote_task_result').parameters.required, ['hostId', 'workspaceId', 'sessionId']);
+  assert.ok(!tool.parameters.properties.action.enum.includes('remote_task_result'));
   const signal = new AbortController().signal;
   const { Readable } = await import('node:stream');
   const { EventEmitter } = await import('node:events');
