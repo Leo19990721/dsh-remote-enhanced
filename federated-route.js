@@ -149,6 +149,7 @@ export function registerFederatedRoute(ctx, options) {
   // from individual Sessions. Read the actual view, not a separate tool catalog.
   return () => [...views.values()].filter(view => !view.stop.signal.aborted).map(view => ({
     sockets: view.sockets,
+    ...(view.gateway.localListMs === undefined ? {} : { localListMs: view.gateway.localListMs }),
     hosts: [...new Set([...view.gateway.statuses.keys(), ...view.gateway.catalogs.keys(), ...view.gateway.catalogReads.keys(), ...view.gateway.catalogErrors.keys(), ...view.gateway.streamStates.keys()])].filter(id => id !== 'local').map(hostId => {
       const eventReady = view.gateway.statuses.get(hostId) === true;
       const catalogCached = view.gateway.catalogs.has(hostId);
@@ -157,6 +158,7 @@ export function registerFederatedRoute(ctx, options) {
         catalogReady: eventReady && view.gateway.freshCatalogs.has(hostId) && !view.gateway.catalogErrors.has(hostId), catalogCached,
         rows: view.gateway.catalogs.get(hostId)?.length || 0,
         reading: view.gateway.catalogReads.has(hostId), ...view.gateway.catalogErrors.get(hostId),
+        ...(view.gateway.catalogTimings.has(hostId) ? { timing: view.gateway.catalogTimings.get(hostId) } : {}),
         workspaceRows: view.gateway.workspaceStates.get(hostId)?.items.length || 0,
         workspaceSessions: view.gateway.workspaceStates.get(hostId)?.items.reduce((total, row) => total + row.sessionIds.length, 0) || 0,
         streams: Object.fromEntries(view.gateway.streamStates.get(hostId) || []),

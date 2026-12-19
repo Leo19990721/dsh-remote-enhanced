@@ -1,4 +1,5 @@
 import { remoteClient } from './remote-adapter.js';
+import { ListReads } from './federated-list-read.js';
 
 // Read-only catalog identifier for this machine; never pass "local" to remote_* tools
 // (use local_* cross-session tools for sibling sessions on this machine, or send_message for this session's subagent tree).
@@ -33,17 +34,20 @@ function navigationData(data) {
   };
 }
 export class UnifiedCatalog {
-  constructor(ctx, { readRemote } = {}) { this.ctx = ctx; this.readRemote = readRemote; this.tail = Promise.resolve(); }
-  run(action, args = {}, signal = new AbortController().signal) {
-    // Serialize metadata snapshots so their bounded reads share one pool interest.
-    const operation = this.tail.catch(() => {}).then(async () => {
-      signal.throwIfAborted();
-      const result = await this.execute(action, args, signal);
-      signal.throwIfAborted();
-      return result;
-    });
-    this.tail = operation;
-    return operation;
+  constructor(ctx, { readRemote } = {}) {
+    this.ctx = ctx; this.readRemote = readRemote;
+    this.localReads = new ListReads();
+  }
+  async run(action, args = {}, signal = new AbortController().signal) {
+    // Discovery and local status must not queue behind a slow remote snapshot.
+    signal.throwIfAborted();
+    const result = await this.execute(action, args, signal);
+    signal.throwIfAborted();
+    return result;
+  }
+  listLocal(signal) {
+    const controller = this.ctx.sessionController;
+    return this.localReads.read(controller, signal, active => controller.list({}, active));
   }
   client() {
     const client = remoteClient(this.ctx);
@@ -73,7 +77,7 @@ export class UnifiedCatalog {
     if (!workspace) fail('WORKSPACE_NOT_FOUND');
     const archived = new Set(this.ctx.workspaceRegistry.archivedSessionIds);
     const owned = new Set(workspace.sessionIds);
-    const rows = (await this.ctx.sessionController.list({}, signal)).items;
+    const rows = (await this.listLocal(signal)).items;
     return rows.filter(row => owned.has(row.sessionId) && !archived.has(row.sessionId) && row.origin !== 'subagent' && row.parentSessionId === undefined)
       .map(sessionSummary).sort((a, b) => b.updatedAt - a.updatedAt || a.sessionId.localeCompare(b.sessionId));
   }
@@ -119,7 +123,7 @@ export class UnifiedCatalog {
     if (action === 'status') return { current: currentTarget(this.client().status()) };
     if (action === 'snapshot') {
       const directory = await this.hosts(signal);
-      const localSessions = (await this.ctx.sessionController.list({}, signal)).items;
+      const localSessions = (await this.listLocal(signal)).items;
       const local = { ...directory.local, backend: 'harness', ...navigationData({
         workspaces: this.ctx.workspaceRegistry.list(), sessions: localSessions,
         archivedSessionIds: this.ctx.workspaceRegistry.archivedSessionIds, pinnedSessionIds: this.ctx.workspaceRegistry.pinnedSessionIds,

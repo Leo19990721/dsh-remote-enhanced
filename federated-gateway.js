@@ -6,6 +6,7 @@ import { stopRemoteChild } from './federated-child-control.js';
 import { hostConnectionError, retryableHostError, connectionIssue } from './federated-connection.js';
 import { forwardSubscriptionQuota, resolveRemoteQuotaPort } from './federated-quota.js';
 import { uploadLocalMentions } from './federated-mentions.js';
+import { ListReads } from './federated-list-read.js';
 
 const EMPTY = () => new AbortController().signal;
 export class FederatedGateway {
@@ -21,6 +22,8 @@ export class FederatedGateway {
     this.catalogStatus = new Map(); this.catalogStatusSeq = 0;
     this.catalogChanges = new Map();
     this.freshCatalogs = new Set();
+    this.localReads = new ListReads();
+    this.catalogTimings = new Map();
   }
   owner(peer) { if (peer?.principal?.kind !== 'owner') throw new Error('OWNER_REQUIRED'); peer.signal?.throwIfAborted(); }
   input(endpoint, payload) {
@@ -106,14 +109,17 @@ export class FederatedGateway {
     this.owner(peer);
     if (this.catalogReads.has(hostId)) return this.catalogReads.get(hostId);
     const signal = AbortSignal.any([this.lifetime, peer.signal, AbortSignal.timeout(30000)]);
+    const started = performance.now();
     const job = (async () => {
-      let channel;
+      let channel, connected, received;
       try {
         channel = await this.channel(hostId, peer, signal);
+        connected = performance.now();
         if (this.catalogReads.get(hostId) !== job) return false;
         const startedAt = this.catalogStatusSeq;
         const changes = []; this.catalogChanges.set(hostId, changes);
-        const result = await channel.call('session/list', payload, signal);
+        const result = await abortable(signal, () => channel.call('session/list', payload, signal));
+        received = performance.now();
         if (this.catalogReads.get(hostId) !== job) return false;
         signal.throwIfAborted();
         if (!result.ok) throw Object.assign(new Error('Session catalog unavailable'), { code: result.error?.code });
@@ -144,7 +150,19 @@ export class FederatedGateway {
         const previous = this.catalogErrors.get(hostId);
         this.catalogErrors.set(hostId, { attempts: (previous?.attempts || 0) + 1, failure: signal.aborted ? 'interrupted' : 'read-failed', issue: connectionIssue(error) });
         return false;
-      } finally { await channel?.release?.(); }
+      } finally {
+        if (this.catalogReads.get(hostId) === job) {
+          const end = performance.now();
+          const previous = this.catalogTimings.get(hostId);
+          this.catalogTimings.set(hostId, {
+            connectMs: Math.round((connected ?? end) - started),
+            listRpcMs: connected === undefined ? null : Math.round((received ?? end) - connected),
+            applyMs: received === undefined ? null : Math.round(end - received),
+            lastSuccessAt: this.catalogErrors.has(hostId) ? previous?.lastSuccessAt ?? null : Date.now(),
+          });
+        }
+        await channel?.release?.();
+      }
     })().finally(() => {
       if (this.catalogReads.get(hostId) === job) { this.catalogReads.delete(hostId); this.catalogChanges.delete(hostId); }
     });
@@ -177,11 +195,22 @@ export class FederatedGateway {
   }
   async list(payload, signal, peer) {
     const refreshing = this.refreshCatalogs(payload, peer);
-    const channel = await this.channel('local', peer, signal);
-    const local = await channel.call('session/list', payload, signal);
+    const started = performance.now();
+    const scan = async active => {
+      const channel = await this.channel('local', peer, active);
+      return channel.call('session/list', payload, active);
+    };
+    const canonical = payload?.args?._request?.constructor === Object && !Object.keys(payload.args._request).length
+      && Object.keys(payload.args).length === 1 && Object.keys(payload).length === 1;
+    const local = canonical
+      ? await this.localReads.read(peer, AbortSignal.any([this.lifetime, peer.signal, signal]), scan)
+      : await scan(signal);
+    this.localListMs = Math.round(performance.now() - started);
     // Fast authorized Hosts join the first response. A slow Host completes in
     // the background and publishes native added events, never blocking local.
-    await Promise.race([refreshing, pause(75, signal)]); signal.throwIfAborted();
+    const budget = 75 - (performance.now() - started);
+    if (budget > 0) await Promise.race([refreshing, pause(budget, signal)]);
+    signal.throwIfAborted();
     const rows = [...this.catalogs].map(([hostId, items]) => ({ hostId, items }));
     if (local.ok) rows.unshift({ hostId: 'local', items: local.value.items });
     rows.sort((a, b) => Number(b.hostId === this.baseHost) - Number(a.hostId === this.baseHost));
