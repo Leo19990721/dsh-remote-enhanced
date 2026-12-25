@@ -91,6 +91,9 @@ for (const [filename, source] of files) {
   const imports = /(?:\b(?:import|export)\s+(?:[^'";]*?\s+from\s*)?|\bimport\s*\(\s*|\brequire\s*\(\s*)['"]([^'"]+)['"]/g;
   for (const match of source.matchAll(imports)) {
     const specifier = match[1];
+    // Cordis Loader resolves its schema library from the running Host. Do
+    // not mistake that method call for an ECMAScript import of a package.
+    if (specifier === 'zod' && match[0].startsWith('import(') && source.slice(match.index - 7, match.index) === 'loader.') continue;
     if (specifier.startsWith('.')) {
       const target = path.posix.normalize(path.posix.join(path.posix.dirname(filename), specifier));
       assert.ok(files.has(target), `${filename} imports missing runtime file ${target}`);

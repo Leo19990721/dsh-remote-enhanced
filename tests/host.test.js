@@ -19,6 +19,7 @@ test('Remote 0.6.10 mounts the Session attach endpoint via dsHarnessRemoteClient
   const runtime = { status: () => ({ mode: 'local' }), gatewaySwitch: { local() {} }, withToolRemote() {}, remoteTypertGateway() {} };
   const ctx = {
     root: { baseDir: profileDirectory },
+    inject(keys) { assert.deepEqual(keys, ['sessionProjections', 'loader']); },
     effect: factory => { const disposer = factory(); if (typeof disposer === 'function') disposers.push(disposer); else if (disposer?.[Symbol.iterator]) for (const item of disposer) if (typeof item === 'function') disposers.push(item); return () => {}; },
     connection: { admit: request => request.admission },
     webServer: { register: value => { routes.set(value.path, value); return () => {}; }, registerUpgrade: () => () => {} },

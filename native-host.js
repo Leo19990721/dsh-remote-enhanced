@@ -5,16 +5,17 @@ import { createFederatedRuntime } from './federated-runtime.js';
 import { registerFederatedRoute } from './federated-route.js';
 import { checkSessionResources } from './federated-resource-check.js';
 import { registerChildControl } from './federated-child-control.js';
-import { taskResultTool } from './federated-task-result.js';
+import { registerForkBoundary, taskResultTool } from './federated-task-result.js';
 import { assertInstallation, installationHealth, selfCheck } from './federated-health.js';
 import { resolveRemoteQuotaPort } from './federated-quota.js';
 export const inject = ['connection', 'webServer', 'workspaceRegistry', 'sessionController', 'remoteAccess', REMOTE_CLIENT_SERVICE, 'tools', 'typert', 'fileUploads', 'commands', 'subagents'];
 export const RPC_CHANNEL = '/dsh-remote-workspaces';
 // Stamped by build-client.mjs. Keep this in the Host entry, not a cached dependency.
-export const RUNTIME_VERSION = '0.1.25';
+export const RUNTIME_VERSION = '0.1.26';
 export async function apply(ctx, config = {}) {
   const remoteQuotaPort = resolveRemoteQuotaPort(config.remoteQuotaPort);
   await assertInstallation(ctx, RUNTIME_VERSION);
+  ctx.inject(['sessionProjections', 'loader'], registerForkBoundary);
   registerChildControl(ctx);
   const federation = createFederatedRuntime(ctx);
   ctx.effect(() => () => federation.dispose(), 'remote-workspaces: independent Host connections');

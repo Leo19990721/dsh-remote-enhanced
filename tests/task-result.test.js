@@ -34,7 +34,7 @@ function fixture(t, initial, opts = {}) {
       assert.deepEqual(payload.args.request.address, { kind: 'session', sessionId: 's' });
       try {
         opts.onFollow?.();
-        yield { type: 'snapshot', header: { id: opts.id ?? 's', isSeeded: opts.seeded }, projections: { asOfSeq: cursor, values: { inbox: { 'next-turn': opts.pending, 'next-step': opts.steered } } }, ...page(initial.length) };
+        yield { type: 'snapshot', header: { id: opts.id ?? 's', isSeeded: opts.seeded }, projections: { asOfSeq: cursor, values: { remoteEnhancedForkBoundary: opts.proof, inbox: { 'next-turn': opts.pending, 'next-step': opts.steered } } }, ...page(initial.length) };
         for (const item of frames.slice(initial.length)) yield item;
         opts.ready?.();
         if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
@@ -206,6 +206,21 @@ test('an unrelated queue splice cannot claim the target or reassign its turn', a
 });
 
 const splice = (target, removedCount, inserted = [], outcome) => event('agent/inbox/spliced', { target, start: 0, removedCount, inserted, outcome });
+
+test('a certified far-away fork boundary allows recent receipts without replaying the parent', async t => {
+  const log = [...round(1, 'parent'), event('session/end-seed', { inherited: true }), ...Array(64000).fill(event('session/end-seed', {})), ...round(785, 'own')];
+  const target = { requestId: 'r785' };
+  const recent = fixture(t, log, { seeded: true, size: 4, proof: 4 });
+  assert.equal((await recent.run(target)).text, 'own');
+  assert.equal(recent.calls.includes('session/events'), false);
+  for (const proof of [null, undefined, 0, -4, log.length, '4']) {
+    assert.deepEqual(await fixture(t, log, { seeded: true, size: 4, proof }).run(target), { status: 'incomplete' });
+  }
+  const inherited = fixture(t, log, { seeded: true, size: 4, proof: -4 });
+  assert.equal((await inherited.run({ turn: 785 })).text, 'own');
+  assert.equal((await recent.run({ requestId: 'r1' })).status, 'incomplete');
+  assert.equal((await fixture(t, log, { seeded: true, size: 4, proof: log.length - 1 }).run(target)).status, 'incomplete');
+});
 
 test('a paged live wait spans claim and next-step transfer without claiming entry prematurely', async t => {
   const log = [...round(1, 'first'), ...round(2, 'second')];

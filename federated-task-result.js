@@ -24,6 +24,38 @@ function validate(args) {
 }
 
 const incomplete = Object.freeze({ status: 'incomplete' });
+const boundaryKey = 'remoteEnhancedForkBoundary';
+
+// The native header carries only isSeeded. Publish the exact cut on the
+// owning Host, never the parent's IDs, messages or queue contents. Count
+// pending input only until the cut. Claims do not survive a fork.
+export async function registerForkBoundary(ctx) {
+  const projections = ctx.get('sessionProjections'), loader = ctx.get('loader');
+  if (!projections?.register || !loader?.import) return;
+  const { z } = await loader.import('zod');
+  const count = z.number().int().nonnegative();
+  await projections.register({
+    key: boundaryKey, stateVersion: 1,
+    stateSchema: z.object({ cut: count, turn: count, step: count, verified: z.boolean() }).nullable(),
+    init(header, cut) {
+      return header.isSeeded && !header.origin && integer(cut, 1) ? { cut, turn: 0, step: 0, verified: false } : null;
+    },
+    apply(state, event) {
+      if (!state || state.verified) return state;
+      if (event.seq === state.cut) return event.type === 'session/end-seed' && event.data?.inherited === true
+        ? { ...state, verified: true } : null;
+      if (event.seq > state.cut || event.type === 'legacy/session-gap') return null;
+      if (event.type !== 'agent/inbox/spliced') return state;
+      const { target, start, inserted, removedCount = 0 } = event.data ?? {};
+      const key = target === 'next-turn' ? 'turn' : target === 'next-step' ? 'step' : undefined;
+      if (!key || !integer(start, 0) || !integer(removedCount, 0) || start + removedCount > state[key] || !Array.isArray(inserted)) return null;
+      return { ...state, [key]: state[key] - removedCount + inserted.length };
+    },
+    wire: { summary: false, viewSchema: z.number().int().nullable(),
+      // Negative cut: usable for turn history, not individual receipts.
+      view: s => !s?.verified ? null : s.turn || s.step ? -s.cut : s.cut },
+  });
+}
 const terminal = new Set(['completed', 'aborted', 'blocked', 'error', 'max-tokens', 'interrupted', 'forked', 'failed']);
 const matches = (message, args, state) => args.requestId !== undefined && message?.source?.kind === 'user'
   && message.source.rpcId === args.requestId && !state.inherited?.has(message.id);
@@ -171,6 +203,9 @@ async function observe(channel, args, signal, progress) {
       const cursor = frame.cursor;
       if (!integer(cursor, -1) || args.sinceSeq > cursor || (frame.projections?.asOfSeq !== undefined && frame.projections.asOfSeq !== cursor)) return incomplete;
       const inbox = frame.projections?.values?.inbox;
+      const proof = frame.header.isSeeded && frame.projections?.asOfSeq === cursor
+        ? frame.projections.values?.[boundaryKey] : undefined;
+      const boundary = Number.isSafeInteger(proof) && Math.abs(proof) <= cursor && proof !== 0 ? Math.abs(proof) : undefined;
       let page = frame, before = cursor + 1;
       const events = [];
       for (let i = 0; ; i++) {
@@ -183,7 +218,9 @@ async function observe(channel, args, signal, progress) {
         // Ordinary forks can copy the source's rpcIds verbatim. Only the
         // suffix after the final inherited marker belongs to this session.
         const cut = events.findLastIndex(e => e.type === 'session/end-seed' && e.data?.inherited === true);
-        const missingSeed = (frame.header.isSeeded && cut < 0) || (args.requestId && cut >= 0 && before > 0);
+        if (boundary !== undefined && (cut >= 0 ? events[cut].seq !== boundary : before <= boundary)) return incomplete;
+        const certified = boundary !== undefined && (proof > 0 || !args.requestId);
+        const missingSeed = !certified && ((frame.header.isSeeded && cut < 0) || (args.requestId && cut >= 0 && before > 0));
         if (missingSeed && (!before || i === 5)) return incomplete;
         state = { cursor, first: cut < 0 ? before : 0, older: page.hasMore && cut < 0, rows: [], last: 0, forkTail: cut >= 0 };
         if (args.requestId && cut >= 0 && !before) {

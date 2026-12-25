@@ -195,6 +195,7 @@ function createLoopbackHandler(allowedPorts) {
 
     const disposers = [];
     const strictCtx = new Proxy({
+      inject(keys) { assert.deepEqual(keys, ['sessionProjections', 'loader']); },
       get: name => provided.get(name),
       effect: fn => { const d = fn(); if (typeof d === 'function') disposers.push(d); else if (d?.[Symbol.iterator]) for (const item of d) if (typeof item === 'function') disposers.push(item); return () => {}; },
       waterfall: async (_event, _ctx, next) => next(),
