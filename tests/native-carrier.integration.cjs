@@ -81,8 +81,10 @@ const fs = require('node:fs');
     assert.equal(sessions.binding('same'), previousBinding);
     assert.notEqual(local.binding, previousBinding);
     await before.binding.session.prompt([{ type: 'text', text: 'synthetic remote request' }], 'queue');
+    await before.binding.session.prompt([{ type: 'text', text: 'synthetic correction' }], 'steer');
     await local.binding.session.prompt([{ type: 'text', text: 'synthetic local request' }], 'queue');
-    assert.deepEqual(calls.filter(row => row[1] === 'session/prompt').map(row => [row[0], row[2].args.request.sessionId]), [['remote', 'same'], ['local', 'same']]);
+    assert.deepEqual(calls.filter(row => row[1] === 'session/prompt').map(([host, , { args: { request } }]) => [host, request.sessionId, request.mode]),
+      [['remote', 'same', 'queue'], ['remote', 'same', 'steer'], ['local', 'same', 'queue']]);
     const presets = ctx.get('remote').agentPresets;
     assert.equal((await presets.list()).value.presets[0].id, 'remote');
     assert.equal((await presets.select('same', 'remote-preset')).value, 'remote-preset');

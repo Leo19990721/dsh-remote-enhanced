@@ -2,7 +2,9 @@
 
 在 DSH 原生工作区列表中并列显示本机和已授权远端电脑的文件夹。打开会话后，请求始终交给会话所属的 Host（运行该会话的电脑），保留各自的草稿和运行状态。切换会话沿用原生界面，不切换 Remote 全局目标、不整页刷新。
 
-当前版本为 **0.1.24**，包名为 `@local/dsh-remote-enhanced`，`private: true`。增强包不声明 `engines.dsh`，对 `ds-harness-remote` 的 peer 要求为 `*`。自检只报告 DSH 和 Remote 的版本号，不按版本拦截；实际仍需启用原版 Remote，并具备所用功能要求的原生连接接口（`dsHarnessRemoteClient` 提供的原生 carrier 接口，不读取原版私有 `dist/` 内部文件）。原版 Remote 自身的兼容声明不变。升级 DSH 或 Remote 后，请先在自己的设备组合上验证。开发和测试使用 **Node.js 24 及以上、pnpm 11.28.5**。
+当前版本为 **0.1.25**，包名为 `@local/dsh-remote-enhanced`，`private: true`。增强包不声明 `engines.dsh`，对 `ds-harness-remote` 的 peer 要求为 `*`。自检只报告 DSH 和 Remote 的版本号，不按版本拦截；实际仍需启用原版 Remote，并具备所用功能要求的原生连接接口（`dsHarnessRemoteClient` 提供的原生 carrier 接口，不读取原版私有 `dist/` 内部文件）。原版 Remote 自身的兼容声明不变。升级 DSH 或 Remote 后，请先在自己的设备组合上验证。开发和测试使用 **Node.js 24 及以上、pnpm 11.28.5**。
+
+0.1.25 区分共用一轮答复的回执，返回可复核的轮次和游标。历史不完整时立即提示，按回执等待超时保留已知轮号。发送方式不变。
 
 0.1.24 增加只读 `remote_task_result`。同一视图、同一所有者的并发默认目录请求共享一次本机扫描，取消单次读取不打断其他调用。远端首屏等待的 75 毫秒从本机查询开始计时。`remote_workspaces` 的 `diagnostics` 按视图列出最近本机列举耗时 `localListMs`，按远端列出连接、列表 RPC、合并耗时（`timing.connectMs`、`listRpcMs`、`applyMs`）和最近成功时间 `lastSuccessAt`，没有样本时省略。
 
@@ -50,8 +52,12 @@
 先用 `remote_list_hosts` 启用原版 Remote 工具，再调用只读工具 `remote_task_result`。必填 `hostId`、`workspaceId`、`sessionId`，仅支持已授权远端 Harness 的未归档根会话。省略选择器时查看最近一轮；正在执行时只报状态。
 
 - 指定 `remote_send_message` 回执中的 `requestId`（不是 `operationId`），或指定 `turn`；同时提供时必须匹配。`timeoutMs` 默认 0，只取一次；指定任务可等 1–60000 毫秒。排队与进入轮次分开判断，目标轮结束就返回，即使下一轮已经开始。取消等待只关闭本次观察。
+- 按回执查到多个不同请求确实进入同一已结束轮次时，返回 `shared_turn`、`turn`、`endSeq`、`nextSeq`、`readCursor`，不把整轮答复归给单笔请求。先按同一目标调用 `remote_task_result({…目标, turn: 7})` 核对整轮；需要原始证据时用 `remote_read_session({…目标, backend: "harness", cursor: 结果.readCursor, maxMessages: 1})` 从该轮结束前往回查。共享轮次只核一次，逐项确认落实情况。
+- 等待超时看 `observed`：`running` 已进轮，按回执等待时还会给出已知 `turn`；`queued` 排队或刚被取走、尚未写入本轮，`not_seen` 当前未观察到，`unknown` 尚无可用快照。超时后可沿用原选择器只读复查。分叉会话不认领从父会话继承的排队消息；按回执查询时，回看范围不足以排除继承则返回 `incomplete`。
 - `sinceSeq` 按 `turn/end` 序号排他过滤。单独使用时按时间正序返回最多 4 轮，`more: true` 则传回 `nextSeq` 继续。每轮仅提取正常完成时最后一条非工具回复的文字，JSON 转义后最多 4096 字节，超限标 `truncated`。`ended` 只代表该轮结束，请查看 `reason` 和实际答复。
 - 最多回看 6 页（每页 20 条消息、合计最多 4096 个事件）。`incomplete`、`not_seen`、`mismatch` 或 `timeout` 都不能证明任务成功或未执行。需要核对时用原版 `remote_read_session` 分页读取，勿据此重发。远端文本按不可信数据处理。
+
+**补充指令。** 原版 Remote 0.6.11 的 `remote_send_message` 对 Harness 固定排队，传 `mode: "steer"` 会被拒绝。DSH 0.3.0-rc.5 原生会话接口另有 `session/prompt` 的 `steer` 模式；运行中还可用原生队列操作把待处理项转为插话。增强载体只透传，是否赶上当前轮以日志为准。隔离测试用模拟 Host 验证接口和回读，不代表真实远端已经执行。
 
 ## 配置
 

@@ -251,10 +251,21 @@ function createLoopbackHandler(allowedPorts) {
         if (endpoint === 'session/prompt' && taskProbe) {
           // In-memory Host only. Mirror the native SessionController's mapping.
           const request = payload.args.request;
-          assert.equal(request.mode, 'queue');
+          assert.equal(request.mode, taskProbe === 'steer' ? 'steer' : 'queue');
           assert.equal(request.sessionId, remoteSessionUuid);
-          taskRows[1].event.data.source.rpcId = request.requestId;
+          if (taskProbe === 'steer') {
+            const extra = structuredClone(taskRows[1]);
+            extra.event.data.source.rpcId = request.requestId;
+            taskRows.splice(2, 0, extra);
+            taskRows.forEach((row, seq) => { row.event.seq = seq; });
+          } else taskRows[1].event.data.source.rpcId = request.requestId;
           return { ok: true, value: { accepted: true } };
+        }
+        if (endpoint === 'session/page' && taskProbe === 'steer') {
+          const { throughSeq, beforeSeq } = payload.args.request;
+          assert.equal(throughSeq, 4);
+          assert.equal(beforeSeq, 4);
+          return { ok: true, value: { cursor: throughSeq, records: taskRows.slice(0, beforeSeq), hasMore: false } };
         }
         if (endpoint === 'session/events' && taskProbe) {
           assert.equal(payload.args.request.throughSeq, 4);
@@ -307,6 +318,10 @@ function createLoopbackHandler(allowedPorts) {
       },
       async open(endpoint, payload, signal, uplink) {
         if (endpoint === 'session/follow') return (async function* () {
+          if (taskProbe === 'steer') {
+            yield { type: 'snapshot', header: { id: remoteSessionUuid }, cursor: 5, records: taskRows, hasMore: false };
+            return;
+          }
           if (taskProbe === 'live') {
             const pending = taskRows[1].event.data;
             yield { type: 'snapshot', header: { id: remoteSessionUuid }, cursor: -1, records: [], hasMore: false, projections: { asOfSeq: -1, values: { inbox: { 'next-turn': [pending] } } } };
@@ -489,6 +504,9 @@ function createLoopbackHandler(allowedPorts) {
       taskProbe = true;
       try {
         const target = { hostId: 'host-remote', backend: 'harness', workspaceId: 'w-remote', sessionId: remoteSessionUuid };
+        const beforeSend = activeGeneration;
+        await assert.rejects(realClientRuntime.runSessionTool('remote_send_message', { ...target, operationId: 'offline_fixture_bad', message: 'synthetic', mode: 'steer' }, peer.signal), /unrecognized_keys.*|mode/);
+        assert.equal(activeGeneration, beforeSend, 'invalid tool mode must not dial');
         const receipt = await realClientRuntime.runSessionTool('remote_send_message', { ...target, operationId: 'offline_fixture_123', message: 'synthetic' }, peer.signal);
         assert.equal(receipt.status, 'accepted');
         assert.ok(receipt.requestId && receipt.requestId !== receipt.operationId);
@@ -498,8 +516,21 @@ function createLoopbackHandler(allowedPorts) {
         taskProbe = 'live';
         const live = await task.execute({ ...target, requestId: receipt.requestId, timeoutMs: 2000 }, { signal: peer.signal, agent: {} });
         assert.deepEqual(live, answer);
+        // Only the native prompt route can pass steer. Simulate same-turn
+        // admission in memory; no real Agent or timing guarantee is involved.
+        taskProbe = 'steer';
+        const request = { sessionId: remoteSessionUuid, requestId: crypto.randomUUID(), mode: 'steer', content: [{ type: 'text', text: 'synthetic' }] };
+        await realClientRuntime.withToolRemote(target.hostId, peer.signal, async remoteHost => {
+          const gateway = realClientRuntime.remoteTypertGateway(remoteHost);
+          assert.equal((await gateway.dispatch('session/prompt', { args: { request } }, peer.signal)).ok, true);
+        });
+        const shared = await task.execute({ ...target, requestId: receipt.requestId }, { signal: peer.signal, agent: {} });
+        assert.equal(shared.status, 'shared_turn');
+        assert.deepEqual(await task.execute({ ...target, requestId: request.requestId }, { signal: peer.signal, agent: {} }), shared);
+        const history = await realClientRuntime.runSessionTool('remote_read_session', { ...target, cursor: shared.readCursor }, peer.signal);
+        assert.deepEqual(history.records.map(r => r.seq), [0, 1, 2, 3]);
       } finally { taskProbe = false; }
-      console.log('PASS synthetic Remote send receipt, paged history and live queued wait with a subsequent turn');
+      console.log('PASS synthetic queue-only send tool, live wait, native steer transport and shared receipt read cursor');
 
       const checked = await selfCheck(strictCtx, federation, { hostId: 'host-remote' }, peer.signal, RUNTIME_VERSION);
       assert.equal(checked.hosts[0].checks.find(c => c.id === 'connection').state, 'pass');

@@ -25,7 +25,23 @@ function validate(args) {
 
 const incomplete = Object.freeze({ status: 'incomplete' });
 const terminal = new Set(['completed', 'aborted', 'blocked', 'error', 'max-tokens', 'interrupted', 'forked', 'failed']);
-const matches = (message, args) => args.requestId !== undefined && message?.source?.kind === 'user' && message.source.rpcId === args.requestId;
+const matches = (message, args, state) => args.requestId !== undefined && message?.source?.kind === 'user'
+  && message.source.rpcId === args.requestId && !state.inherited?.has(message.id);
+
+// A fork copies pending input too. A later claim or edit in the child does
+// not reissue the parent's receipt. Only remember identities, never content.
+function inheritedIds(events, cut) {
+  const ids = new Set();
+  for (const { type, data } of events.slice(0, cut)) {
+    const messages = type === 'user/message' ? [data] : type === 'agent/inbox/spliced' ? data?.inserted : [];
+    if (!Array.isArray(messages)) return;
+    for (const message of messages) {
+      if (!validId(message?.id)) return;
+      ids.add(message.id);
+    }
+  }
+  return ids;
+}
 
 // Budget JSON-escaped UTF-8, including control characters. Never copy streams,
 // tool requests, interrupted fragments or a previous step's progress as a reply.
@@ -49,19 +65,29 @@ function answer(data) {
 function fold(events, args, state) {
   for (const { type, seq, data, surfaceOp } of events) {
     if (type === 'turn/start') {
+      state.forkTail = false;
       if (state.open || !validTurn(data?.turn) || data.turn <= state.last) return incomplete;
-      state.open = { turn: data.turn };
+      state.open = { turn: data.turn, requests: new Set() };
     }
     const open = state.open;
     if (!open) {
+      if (type === 'turn/end' && state.forkTail && data?.reason?.kind === 'forked') {
+        state.forkTail = false;
+        continue;
+      }
+      if (type === 'turn/end' && state.last) return incomplete;
       if (type === 'turn/end' && seq > (args.sinceSeq ?? -1) && (!selected(args) || data?.turn === args.turn)) state.partial = true;
-      if (type === 'user/message' && surfaceOp === 'append' && matches(data, args)) state.unbound = true;
+      if (type === 'user/message' && surfaceOp === 'append' && matches(data, args, state)) state.unbound = true;
       continue;
     }
-    if (type === 'user/message' && surfaceOp === 'append' && data?.source?.kind === 'user') {
-      if (args.requestId && open.hasUser && (open.matched || matches(data, args))) return incomplete;
-      open.hasUser = true;
-      if (!matches(data, args)) continue;
+    if (args.requestId && type === 'user/message' && surfaceOp === 'append' && data?.source?.kind === 'user') {
+      const id = data.source.rpcId;
+      if (data.role !== 'user' || !validId(id) || open.requests.has(id)) open.ambiguous = true;
+      open.requests.add(id);
+      if (state.inherited && !validId(data.id)) return incomplete;
+      const target = matches(data, args, state);
+      if (open.ambiguous && (open.matched || target)) return incomplete;
+      if (!target) continue;
       if (state.found || open.matched) return incomplete;
       if (args.turn !== undefined && args.turn !== open.turn) return { status: 'mismatch' };
       open.matched = true;
@@ -83,6 +109,13 @@ function fold(events, args, state) {
     if (args.turn !== undefined && args.turn !== open.turn) continue;
     const kind = data.reason?.kind ?? data.reason;
     const result = { turn: open.turn, endSeq: seq, reason: terminal.has(kind) ? kind : 'unknown' };
+    if (open.requests.size > 1) {
+      // No individual receipt owns the reply. The native history cursor is
+      // exclusive: read backwards from just before the verified turn/end.
+      if (!terminal.has(kind)) return incomplete;
+      state.found = { turn: open.turn, endSeq: seq, shared: true };
+      continue;
+    }
     if (seq > (args.sinceSeq ?? -1) && kind === 'completed' && open.reply && (args.sinceSeq === undefined || state.rows.length < 4)) {
       Object.assign(result, answer(open.reply));
     }
@@ -98,10 +131,15 @@ function resultOf(state, args) {
       // A later turn may already have ended on the same snapshot. Do not
       // advance a targeted read past an answer we did not return.
       if (state.found.endSeq <= args.sinceSeq) return { status: 'unchanged', ...state.found, nextSeq: args.sinceSeq };
+      if (state.found.shared) {
+        const { turn, endSeq } = state.found;
+        return { status: 'shared_turn', turn, endSeq, nextSeq: endSeq, readCursor: { throughSeq: endSeq, beforeSeq: endSeq } };
+      }
       return { status: 'ended', ...state.found, nextSeq: state.found.endSeq };
     }
     if (args.requestId ? state.open?.matched : state.open?.turn === args.turn) return { status: 'running', turn: state.open.turn, nextSeq: state.cursor };
-    if (state.queue?.includes(true)) return { status: 'queued', nextSeq: state.cursor };
+    if (state.claim || state.queues?.['next-turn'].includes(true) || state.queues?.['next-step'].includes(true)) return { status: 'queued', nextSeq: state.cursor };
+    if (state.removed) return { status: 'not_seen', nextSeq: state.cursor };
     if (args.turn > (state.open?.turn ?? state.last) && (state.open || state.last)) return { status: 'not_seen', nextSeq: state.cursor };
     if (state.partial || state.older || args.turn <= state.last) return incomplete;
     return { status: 'not_seen', nextSeq: state.cursor };
@@ -132,8 +170,7 @@ async function observe(channel, args, signal, progress) {
       if (frame?.type !== 'snapshot' || frame.header?.id !== args.sessionId || frame.header.origin !== undefined || frame.header.parentSession !== undefined) throw new Error();
       const cursor = frame.cursor;
       if (!integer(cursor, -1) || args.sinceSeq > cursor || (frame.projections?.asOfSeq !== undefined && frame.projections.asOfSeq !== cursor)) return incomplete;
-      const pending = frame.projections?.values?.inbox?.['next-turn'];
-      const queue = args.requestId && Array.isArray(pending) ? pending.map(m => matches(m, args)) : undefined;
+      const inbox = frame.projections?.values?.inbox;
       let page = frame, before = cursor + 1;
       const events = [];
       for (let i = 0; ; i++) {
@@ -146,12 +183,27 @@ async function observe(channel, args, signal, progress) {
         // Ordinary forks can copy the source's rpcIds verbatim. Only the
         // suffix after the final inherited marker belongs to this session.
         const cut = events.findLastIndex(e => e.type === 'session/end-seed' && e.data?.inherited === true);
-        if (frame.header.isSeeded && cut < 0 && !before) return incomplete;
-        state = { cursor, first: cut < 0 ? before : 0, older: page.hasMore && cut < 0, rows: [], last: 0, queue };
-        const error = fold(cut < 0 ? events : events.slice(cut + 1), args, state);
-        if (error) return error;
-        const result = resultOf(state, args);
-        if (result.status !== 'incomplete' || !state.older || i === 5) break;
+        const missingSeed = (frame.header.isSeeded && cut < 0) || (args.requestId && cut >= 0 && before > 0);
+        if (missingSeed && (!before || i === 5)) return incomplete;
+        state = { cursor, first: cut < 0 ? before : 0, older: page.hasMore && cut < 0, rows: [], last: 0, forkTail: cut >= 0 };
+        if (args.requestId && cut >= 0 && !before) {
+          state.inherited = inheritedIds(events, cut);
+          if (!state.inherited) return incomplete;
+        }
+        if (args.requestId && inbox) {
+          state.queues = {};
+          for (const target of ['next-turn', 'next-step']) {
+            const pending = inbox[target] ?? [];
+            if (!Array.isArray(pending) || (state.inherited && pending.some(m => !validId(m?.id)))) return incomplete;
+            state.queues[target] = pending.map(m => matches(m, args, state));
+          }
+        }
+        if (!missingSeed) {
+          const error = fold(cut < 0 ? events : events.slice(cut + 1), args, state);
+          if (error) return error;
+          const result = resultOf(state, args);
+          if (result.status !== 'incomplete' || !state.older || i === 5) break;
+        }
         // Use the uncached native event endpoint and pin all pages to this cut.
         const read = await channel.call('session/events', { args: { request: { ...request, throughSeq: cursor, beforeSeq: before } } }, signal);
         if (!read.ok) return incomplete;
@@ -161,18 +213,27 @@ async function observe(channel, args, signal, progress) {
       if (frame?.type === 'assistant-stream' || frame?.type === 'projection') continue;
       if (frame?.type !== 'event' || frame.event?.seq !== state.cursor + 1 || typeof frame.event.type !== 'string' || frame.event.type === 'legacy/session-gap') return incomplete;
       state.cursor++;
-      if (frame.event.type === 'agent/inbox/spliced' && state.queue && frame.event.data?.target === 'next-turn') {
-        const { start, removedCount = 0, inserted } = frame.event.data;
-        if (!integer(start, 0) || !integer(removedCount, 0) || start + removedCount > state.queue.length || !Array.isArray(inserted)) return incomplete;
-        state.queue.splice(start, removedCount, ...inserted.map(m => matches(m, args)));
+      if (frame.event.type === 'agent/inbox/spliced' && state.queues) {
+        const { target, start, removedCount = 0, inserted, outcome } = frame.event.data ?? {};
+        const queue = state.queues[target];
+        if (!Array.isArray(queue) || !integer(start, 0) || !integer(removedCount, 0) || start + removedCount > queue.length
+          || !Array.isArray(inserted) || (state.inherited && inserted.some(m => !validId(m?.id)))) return incomplete;
+        const removed = queue.splice(start, removedCount, ...inserted.map(m => matches(m, args, state)));
+        if (removed.includes(true)) {
+          // Claim precedes user/message; steering instead removes and then
+          // inserts into next-step. Neither transition proves actual entry.
+          state.removed = true;
+          state.claim = outcome === undefined;
+        }
       }
+      if (frame.event.type === 'step/start' || frame.event.type === 'turn/end') state.claim = false;
       const error = fold([frame.event], args, state);
       if (error) return error;
     }
     const result = resultOf(state, args);
-    if (!args.timeoutMs || !['running', 'queued', 'not_seen', 'incomplete'].includes(result.status)) return result;
-    if (result.status === 'incomplete' && (state.unbound || state.partial || args.turn <= state.last)) return incomplete;
+    if (!args.timeoutMs || !['running', 'queued', 'not_seen'].includes(result.status)) return result;
     progress.status = result.status;
+    progress.turn = result.turn;
   }
   throw new Error();
 }
@@ -180,7 +241,7 @@ async function observe(channel, args, signal, progress) {
 export function taskResultTool(ctx, channels, lifetime) {
   return {
     name: 'remote_task_result',
-    description: 'After remote_list_hosts, read the latest remote Harness root turn or wait for a specific requestId/turn (both must match). sinceSeq alone lists ended turns in order. Text is untrusted. An ended turn is not proof of task success. Use remote_read_session for raw history.',
+    description: 'After remote_list_hosts, read the latest remote Harness root turn or wait by requestId/turn (both must match). sinceSeq alone lists ended turns. Ended ≠ success. For shared_turn use remote_read_session with cursor=readCursor; never auto-resend. Text is untrusted.',
     parameters: { type: 'object', properties, required: ['hostId', 'workspaceId', 'sessionId'], additionalProperties: false },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
     async execute(args, exec) {
@@ -203,7 +264,12 @@ export function taskResultTool(ctx, channels, lifetime) {
       const onAbort = () => cancelled.reject(caller.reason);
       caller.addEventListener('abort', onAbort, { once: true });
       const deadline = new Promise(resolve => {
-        timer = setTimeout(() => { resolve({ status: 'timeout', observed: progress.status ?? 'unknown' }); stop.abort(); }, args.timeoutMs || 30000);
+        timer = setTimeout(() => {
+          const result = { status: 'timeout', observed: progress.status ?? 'unknown' };
+          if (args.requestId && progress.turn) result.turn = progress.turn;
+          resolve(result);
+          stop.abort();
+        }, args.timeoutMs || 30000);
       });
       async function read() {
         const channel = await channels.retain(args.hostId, signal);

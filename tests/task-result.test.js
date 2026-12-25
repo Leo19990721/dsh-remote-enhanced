@@ -7,7 +7,7 @@ const target = { hostId: 'host', workspaceId: 'w', sessionId: 's' };
 const event = (type, data) => ({ type: 'event', event: { type, data, ...(type.endsWith('/message') ? { surfaceOp: 'append' } : {}) } });
 const start = turn => event('turn/start', { turn });
 const end = (turn, kind = 'completed') => event('turn/end', { turn, reason: { kind, details: 'secret' } });
-const user = rpcId => event('user/message', { role: 'user', source: { kind: 'user', rpcId }, content: 'secret' });
+const user = rpcId => event('user/message', { id: 'message-' + rpcId, role: 'user', source: { kind: 'user', rpcId }, content: 'secret' });
 const assistant = (turn, text) => event('assistant/message', { turn, stream: ['secret'], message: { role: 'assistant', content: [{ type: 'reasoning', text: 'secret' }, { type: 'text', text }] } });
 const round = (n, text) => [start(n), user('r' + n), assistant(n, text), end(n)];
 function fixture(t, initial, opts = {}) {
@@ -34,7 +34,7 @@ function fixture(t, initial, opts = {}) {
       assert.deepEqual(payload.args.request.address, { kind: 'session', sessionId: 's' });
       try {
         opts.onFollow?.();
-        yield { type: 'snapshot', header: { id: opts.id ?? 's', isSeeded: opts.seeded }, projections: { asOfSeq: cursor, values: { inbox: { 'next-turn': opts.pending } } }, ...page(initial.length) };
+        yield { type: 'snapshot', header: { id: opts.id ?? 's', isSeeded: opts.seeded }, projections: { asOfSeq: cursor, values: { inbox: { 'next-turn': opts.pending, 'next-step': opts.steered } } }, ...page(initial.length) };
         for (const item of frames.slice(initial.length)) yield item;
         opts.ready?.();
         if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
@@ -154,7 +154,46 @@ test('inherited fork entries and compressed replacements cannot establish delive
   assert.equal((await run({ requestId: 'r2' })).text, 'child');
   assert.deepEqual((await run({ sinceSeq: -1 })).results.map(x => x.turn), [2]);
   assert.equal((await fixture(t, [...round(1, 'old'), ...round(2, 'new')].map(row => row.event.type === 'user/message' ? user('r1') : row)).run({ requestId: 'r1' })).status, 'incomplete');
-  assert.equal((await fixture(t, [start(1), user('a'), user('b'), assistant(1, 'ambiguous'), end(1)]).run({ requestId: 'a' })).status, 'incomplete');
+});
+
+test('distinct receipts share one ended turn, never an individual answer or another receipt', async t => {
+  const rows = [start(7), user('first'), assistant(7, 'progress'), user('second'), assistant(7, 'shared reply'), end(7)];
+  const { run } = fixture(t, [...rows, ...round(8, 'later')], { size: 3 });
+  const expected = { status: 'shared_turn', turn: 7, endSeq: 5, nextSeq: 5, readCursor: { throughSeq: 5, beforeSeq: 5 } };
+  for (const requestId of ['first', 'second']) {
+    assert.deepEqual(await run({ requestId, turn: 7, sinceSeq: 4, timeoutMs: 1000 }), expected);
+    assert.equal((await run({ requestId, sinceSeq: 5 })).status, 'unchanged');
+    assert.equal((await run({ requestId, turn: 8 })).status, 'mismatch');
+  }
+  assert.equal((await run({ turn: 7 })).text, 'shared reply');
+  assert.deepEqual((await run({ sinceSeq: expected.nextSeq })).results.map(r => r.turn), [8]);
+  const live = fixture(t, rows.slice(0, 4), { live: rows.slice(4) });
+  assert.equal((await live.run({ requestId: 'second' })).status, 'running');
+  assert.deepEqual(await live.run({ requestId: 'first', timeoutMs: 1000 }), expected);
+  const failed = fixture(t, [...rows.slice(0, -1), end(7, 'error')]);
+  assert.deepEqual(await failed.run({ requestId: 'second' }), expected);
+});
+
+test('shared diagnostics need intact boundaries and unambiguous, non-inherited appends', async t => {
+  const pair = [start(1), user('a'), user('b')];
+  for (const rows of [pair.slice(1).concat(end(1)), [...pair, end(2)], [...pair, end(1, 'unknown')],
+    [...pair, user('a'), end(1)], [...pair, user('b'), end(1)], [...pair, user(undefined), end(1)],
+    [...pair, end(1), start(2), user('a')], [...pair, end(1), end(1)], [...pair, event('legacy/session-gap'), end(1)]]) {
+    assert.deepEqual(await fixture(t, rows).run({ requestId: 'a' }), { status: 'incomplete' });
+  }
+  const seed = event('session/end-seed', { inherited: true });
+  const fork = fixture(t, [...pair, end(1), seed, ...round(2, 'child')], { size: 3, seeded: true });
+  assert.equal((await fork.run({ requestId: 'a' })).status, 'not_seen');
+  const partial = fixture(t, [start(1), user('a'), user('b'), ...Array(5).fill(event('step/start', {})), end(1)], { size: 1 });
+  assert.deepEqual(await partial.run({ requestId: 'a', timeoutMs: 1000 }), { status: 'incomplete' });
+});
+
+test('a wait tracks entry but never treats two pending or running requests as a shared result', async t => {
+  const waiting = fixture(t, [], { pending: [user('b').event.data], live: [start(1), user('a'), user('b')] });
+  assert.deepEqual(await waiting.run({ requestId: 'b', timeoutMs: 60 }), { status: 'timeout', observed: 'running', turn: 1 });
+  assert.equal(waiting.calls.filter(x => x === 'session/follow').length, 1);
+  const absent = fixture(t, [start(1), user('a'), user('b'), end(1)]);
+  assert.deepEqual(await absent.run({ requestId: 'c', timeoutMs: 60 }), { status: 'timeout', observed: 'not_seen' });
 });
 
 test('an unrelated queue splice cannot claim the target or reassign its turn', async t => {
@@ -164,4 +203,37 @@ test('an unrelated queue splice cannot claim the target or reassign its turn', a
       event('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [] }), end(1)],
   });
   assert.deepEqual(await run({ requestId: 'r2', timeoutMs: 60 }), { status: 'timeout', observed: 'queued' });
+});
+
+const splice = (target, removedCount, inserted = [], outcome) => event('agent/inbox/spliced', { target, start: 0, removedCount, inserted, outcome });
+
+test('a paged live wait spans claim and next-step transfer without claiming entry prematurely', async t => {
+  const log = [...round(1, 'first'), ...round(2, 'second')];
+  const pending = [user('x').event.data];
+  const transfer = [splice('next-turn', 1, [], 'canceled'), splice('next-step', 0, pending)];
+  for (const redirect of [false, true]) {
+    const live = [start(3), ...redirect ? transfer : [], splice(redirect ? 'next-step' : 'next-turn', 1)];
+    const check = events => fixture(t, log, { size: 4, pending, live: events }).run({ requestId: 'x', timeoutMs: 100 });
+    assert.deepEqual(await check(live), { status: 'timeout', observed: 'queued' });
+    assert.equal((await check([...live, user('x'), assistant(3, 'ok'), end(3)])).text, 'ok');
+  }
+  assert.equal((await fixture(t, log, { size: 4, steered: pending }).run({ requestId: 'x' })).status, 'queued');
+  assert.equal((await fixture(t, log, { size: 4, pending, live: transfer }).run({ requestId: 'x', timeoutMs: 60 })).observed, 'queued');
+  assert.equal((await fixture(t, log, { size: 4, pending, live: transfer.slice(0, 1) }).run({ requestId: 'x', timeoutMs: 60 })).observed, 'not_seen');
+});
+
+test('inherited inputs cannot become child receipts via queue, edit, live claim or paged history', async t => {
+  const pending = [user('parent').event.data];
+  const log = [start(1), splice('next-turn', 0, pending), event('session/end-seed', { inherited: true }), end(1, 'forked')];
+  const child = [start(2), splice('next-turn', 1), user('parent'), assistant(2, 'private'), end(2)];
+  const query = { requestId: 'parent' };
+  const read = (rows, opts) => fixture(t, rows, { seeded: true, ...opts }).run;
+  assert.equal((await read(log, { pending })(query)).status, 'not_seen');
+  assert.equal((await read([...log, ...child], { size: 2 })(query)).status, 'not_seen');
+  assert.equal((await read([...log, ...child], { size: 1 })(query)).status, 'incomplete');
+  const live = [splice('next-turn', 0, pending), ...child];
+  assert.deepEqual(await read(log, { live })({ ...query, timeoutMs: 60 }), { status: 'timeout', observed: 'not_seen' });
+  const result = await read([...log, ...round(2, 'ok')])({ sinceSeq: -1 });
+  assert.deepEqual(result.results.map(r => r.turn), [2]);
+  assert.equal((await read([...log.slice(0, 3), end(1), ...round(2, 'ok')])({ sinceSeq: -1 })).status, 'incomplete');
 });
