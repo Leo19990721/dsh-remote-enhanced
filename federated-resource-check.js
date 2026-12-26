@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { FederatedGateway } from './federated-gateway.js';
+import { sessionMedia } from './federated-media.js';
 import { loopbackTarget, SessionPreviews } from './federated-previews.js';
 import { request } from 'node:http';
 
@@ -12,9 +13,24 @@ export async function checkSessionResources(options, input, signal, peer) {
   const id = gateway.identities.encode(input.hostId, 'session', input.sessionId);
   const output = { hostId: input.hostId, sessionId: input.sessionId };
   const failed = error => ({ ok: false, code: /^[A-Za-z0-9_./-]{1,100}$/.test(error?.code || '') ? error.code : 'UNAVAILABLE' });
+  if (input.checkImage === true) {
+    if (input.hostId === 'local' || typeof input.path !== 'string' || !input.path) throw new Error('A remote image path is required.');
+    try {
+      const image = await sessionMedia(gateway, new URLSearchParams({ sessionId: id, path: input.path }), AbortSignal.any([signal, AbortSignal.timeout(15000)]), peer);
+      output.image = image.status === 200 ? { ok: true, bytes: image.data.byteLength, complete: true } : { ok: false, status: image.status };
+    } catch (error) { signal.throwIfAborted(); output.image = failed(error); }
+    return output;
+  }
   if (typeof input.path === 'string') {
     try {
-      const list = await gateway.call('workspaceFiles/list', { args: { workspaceFileScopeId: id, path: input.path } }, signal, peer);
+      // Remote throws on an out-of-workspace directory lookup, even when
+      // the same Session may stat this exact regular file. Never retry IO
+      // on transport failure, cancellation or a failed owner check.
+      const list = await gateway.call('workspaceFiles/list', { args: { workspaceFileScopeId: id, path: input.path } }, signal, peer).catch(error => {
+        signal.throwIfAborted();
+        if (!['WORKSPACE_PATH_DENIED', 'workspace-file/outside-workspace', 'workspace-file/not-directory'].includes(error?.code)) throw error;
+        return { ok: false, error };
+      });
       if (list.ok) output.file = { ok: true, kind: 'directory', entries: list.value.entries.length, truncated: list.value.truncated };
       else {
         const file = await gateway.call('workspaceFiles/stat', { args: { workspaceFileScopeId: id, path: input.path } }, signal, peer);

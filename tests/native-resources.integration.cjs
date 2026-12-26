@@ -194,9 +194,12 @@ const { once } = require('node:events');
     const second = await remote.workspaceFiles.readBytes('s', 'same.png', {}, stop.signal); assert.deepEqual(second.value.data, localFile);
     const list = await remote.workspaceFiles.list(id, '.', stop.signal); assert.equal(list.value.entries[0].name, 'same.png');
     const pdf = await remote.officeKit.render(id, 'same.docx', 'foreground', stop.signal); assert.equal(pdf.ok, true, JSON.stringify(pdf.error)); assert.deepEqual(pdf.value.data, new Uint8Array([37, 80, 68, 70])); assert.equal(pdf.value.bytes, 4);
-    const query = new URLSearchParams({ viewId: carrier.viewId, sessionId: id, path: 'same.png' });
+    const query = new URLSearchParams({ viewId: carrier.viewId, sessionId: id, path: 'D:/项目/navy.png' });
+    const beforeImage = calls.length;
     assert.equal((await fetch(base + 'dsh-session-hosts/media?' + query)).status, 401);
     const image = await send('dsh-session-hosts/media?' + query); assert.equal(image.status, 200); assert.equal(image.headers.get('content-type'), 'image/png'); assert.deepEqual(new Uint8Array(await image.arrayBuffer()), file);
+    assert.equal(calls[beforeImage][1], 'workspaceFiles/stat');
+    assert.ok(calls.slice(beforeImage).every(([host, , { args }]) => host === 'pc' && args.path === 'D:\\项目\\navy.png'));
     assert.ok(calls.filter(row => row[0] === 'pc').every(row => row[2].args.workspaceFileScopeId === 's'));
     console.log('PASS webpage proposal -> DSH confirmation -> installed generated file API -> native preview/save bridge, plus cancellation, directory ownership, complete remote reads, Office PDF and image authentication');
   } finally {

@@ -2,6 +2,22 @@
 // a full-file request must consume all windows rather than treating one as EOF.
 export const REMOTE_FILE_MAX_BYTES = 100 * 1024 * 1024;
 const WINDOW = 1024 * 1024;
+// DSH file addresses use '/' even on Windows. Remote 0.6.11 compares
+// parse(input).root with parse(resolve(input)).root, so 'D:/' and 'D:\\'
+// disagree for a permitted external file. Use native separators on the wire
+// only. No resolution, decoding, permission fallback or directory access.
+function driveFile(value) {
+  return typeof value === 'string' && /^[a-z]:\/(?![\\/])[^:\x00-\x1f\x7f]+$/i.test(value)
+    && !value.split(/[\\/]/).includes('..') ? value.replaceAll('/', '\\') : value;
+}
+export function remoteFileArgs(endpoint, args) {
+  if (!['workspaceFiles/stat', 'workspaceFiles/read', 'workspaceFiles/readBytes', 'officeKit/render'].includes(endpoint)) return args;
+  const path = driveFile(args.path);
+  const options = args.options;
+  const baseFile = endpoint === 'workspaceFiles/readBytes' ? driveFile(options?.baseFile) : options?.baseFile;
+  if (path === args.path && baseFile === options?.baseFile) return args;
+  return { ...args, path, ...(baseFile !== options?.baseFile ? { options: { ...options, baseFile } } : {}) };
+}
 function failed(code, message) { throw Object.assign(new Error(message), { code }); }
 function bytesOf(result) {
   const value = result.value;

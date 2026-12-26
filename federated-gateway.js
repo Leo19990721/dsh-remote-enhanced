@@ -1,7 +1,7 @@
 import { SurfaceIdentities, mapInput, mapSchema, schemaOf } from './federated-identities.js';
 import { abortable, combineBaselines, StreamQueue, pause } from './federated-streams.js';
 import { FederatedEvents } from './federated-events.js';
-import { readRemoteFile, renderRemoteOffice } from './federated-files.js';
+import { readRemoteFile, remoteFileArgs, renderRemoteOffice } from './federated-files.js';
 import { stopRemoteChild } from './federated-child-control.js';
 import { hostConnectionError, retryableHostError, connectionIssue } from './federated-connection.js';
 import { forwardSubscriptionQuota, resolveRemoteQuotaPort } from './federated-quota.js';
@@ -36,7 +36,8 @@ export class FederatedGateway {
     }));
     if (descriptor?.invocation?.kind === 'context' && ['session', 'agent'].includes(descriptor.invocation.context)) fields.push({ wire: descriptor.invocation.wire, kind: 'session' });
     const result = mapInput(this.identities, payload.args, fields);
-    return { hostId: result.hostId, payload: { ...payload, args: result.args }, descriptor };
+    const args = result.hostId === 'local' ? result.args : remoteFileArgs(endpoint, result.args);
+    return { hostId: result.hostId, payload: { ...payload, args }, descriptor };
   }
   status(hostId, online) {
     if (this.statuses.get(hostId) === online) return;
