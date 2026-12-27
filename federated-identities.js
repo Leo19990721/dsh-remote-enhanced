@@ -2,6 +2,7 @@ const PREFIX = 'dsh-peer:';
 const KIND = new Map([
   ...['sessionId', 'parentSessionId', 'childSessionId', 'parentSession', 'agentId', 'beforeSessionId'].map(key => [key, 'session']),
   ...['workspaceId', 'beforeWorkspaceId'].map(key => [key, 'workspace']),
+  ...['environmentId', 'defaultEnvironmentId'].map(key => [key, 'environment']),
   ...['sessionIds', 'archivedSessionIds', 'pinnedSessionIds'].map(key => [key, 'session']),
   ['workspaceIds', 'workspace'],
 ]);

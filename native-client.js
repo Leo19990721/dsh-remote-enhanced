@@ -270,7 +270,7 @@ async function installSessionCarrier(ctx, { fetch: send = globalThis.fetch, sign
       if (!result.ok) throw Object.assign(new Error(result.error.message), result.error);
     });
   }
-  const identityFields = new Set(['sessionId', 'agentId', 'workspaceId', 'workspaceFileScopeId', 'parentSessionId', 'childSessionId', 'parentSession', 'beforeSessionId', 'beforeWorkspaceId', 'sessionIds', 'workspaceIds']);
+  const identityFields = new Set(['sessionId', 'agentId', 'workspaceId', 'environmentId', 'defaultEnvironmentId', 'workspaceFileScopeId', 'parentSessionId', 'childSessionId', 'parentSession', 'beforeSessionId', 'beforeWorkspaceId', 'sessionIds', 'workspaceIds']);
   function hasSessionIdentity(payload) {
     const seen = new WeakSet();
     const visit = (value, identity = false) => {

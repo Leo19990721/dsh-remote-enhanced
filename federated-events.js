@@ -21,7 +21,7 @@ export class FederatedEvents {
   }
   publishCatalog(hostId, summaries) {
     for (const client of this.clients.values()) {
-      if (!client.active.aborted) client.queue.push({ hostId, summaries });
+      if (!client.active.aborted) client.queue.push({ hostId, summaries, epoch: this.gateway.catalogEpoch.get(hostId) ?? 0 });
     }
   }
   // Compare at dequeue time. Both transports await the write before next();
@@ -30,6 +30,11 @@ export class FederatedEvents {
     if (active.aborted) return;
     const { hostId, summaries, notification } = item;
     if (!hostId) { yield item; return; }
+    // Early notifications already updated the owner's cache. Replay it only
+    // after the same view has received that Host's grouping and archive data.
+    const stale = () => active.aborted || (notification || summaries?.length) && (!this.gateway.canList(hostId)
+      || item.epoch !== undefined && item.epoch !== (this.gateway.catalogEpoch.get(hostId) ?? 0));
+    if (stale()) return;
     let published = this.publishedCatalogs.get(hostId);
     if (!published) this.publishedCatalogs.set(hostId, published = new Map());
     let listed = this.listed.get(hostId);
@@ -60,6 +65,7 @@ export class FederatedEvents {
       published.delete(id); listed.delete(id);
     }
     for (const row of summaries) {
+      if (stale()) return;
       const id = row.sessionId, previous = published.get(id);
       const staleList = listed.has(id) && listed.get(id) !== row.running;
       if (!staleList && isDeepStrictEqual(previous, row)) continue;
@@ -67,12 +73,12 @@ export class FederatedEvents {
       // hints; activity and status also update ordering and resident Sessions.
       if (previous && row.updatedAt > previous.updatedAt) {
         yield { type: 'emit', event: 'api-session/activity', args: [id, row.updatedAt] };
-        if (active.aborted) return;
+        if (stale()) return;
         published.set(id, { ...previous, updatedAt: row.updatedAt });
       }
       if ((staleList || (previous && row.running !== previous.running)) && typeof row.running === 'boolean') {
         yield { type: 'emit', event: 'api-session/status', args: [id, row.running] };
-        if (active.aborted) return;
+        if (stale()) return;
         if (previous) published.set(id, { ...published.get(id), running: row.running, agentAvailable: true });
         if (listed.has(id)) listed.set(id, row.running);
       }
@@ -125,7 +131,7 @@ export class FederatedEvents {
             client.pending.delete(eventId); queue.push({ ...frame, eventId });
           } else if (frame.type === 'emit') {
             const mapped = this.notification(host.hostId, frame);
-            if (mapped) queue.push(host.hostId !== 'local' && frame.event.startsWith('api-session/') ? { hostId: host.hostId, notification: mapped } : mapped);
+            if (mapped) queue.push(host.hostId !== 'local' && frame.event.startsWith('api-session/') ? { hostId: host.hostId, notification: mapped, epoch: this.gateway.catalogEpoch.get(host.hostId) ?? 0 } : mapped);
           }
         }
         if (!active.aborted) throw new Error('Host event stream ended');

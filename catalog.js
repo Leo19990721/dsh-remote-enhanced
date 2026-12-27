@@ -67,8 +67,14 @@ export class UnifiedCatalog {
       ...(error ? { error } : {}),
     };
   }
+  localRows() {
+    const registry = this.ctx.workspaceRegistry;
+    return registry.list().map(row => ({ id: row.id, title: row.title, sessionIds: row.sessionIds,
+      createdAt: row.createdAt, updatedAt: row.updatedAt,
+      path: row.path ?? registry.environments?.mainDirectory(row.defaultEnvironmentId) ?? '' }));
+  }
   localWorkspaces() {
-    return this.ctx.workspaceRegistry.list().map(row => ({
+    return this.localRows().map(row => ({
       hostId: LOCAL, backend: 'harness', workspaceId: row.id, title: text(row.title), path: row.path,
     }));
   }
@@ -125,7 +131,7 @@ export class UnifiedCatalog {
       const directory = await this.hosts(signal);
       const localSessions = (await this.listLocal(signal)).items;
       const local = { ...directory.local, backend: 'harness', ...navigationData({
-        workspaces: this.ctx.workspaceRegistry.list(), sessions: localSessions,
+        workspaces: this.localRows(), sessions: localSessions,
         archivedSessionIds: this.ctx.workspaceRegistry.archivedSessionIds, pinnedSessionIds: this.ctx.workspaceRegistry.pinnedSessionIds,
       }) };
       const computers = [local], unavailable = [];

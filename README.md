@@ -2,7 +2,9 @@
 
 在 DSH 原生工作区列表中并列显示本机和已授权远端电脑的文件夹。打开会话后，请求始终交给会话所属的 Host（运行该会话的电脑），保留各自的草稿和运行状态。切换会话沿用原生界面，不切换 Remote 全局目标、不整页刷新。
 
-当前版本为 **0.1.27**，包名为 `@local/dsh-remote-enhanced`，`private: true`。增强包不声明 `engines.dsh`，对 `ds-harness-remote` 的 peer 要求为 `*`。自检只报告 DSH 和 Remote 的版本号，不按版本拦截；实际仍需启用原版 Remote，并具备所用功能要求的原生连接接口（`dsHarnessRemoteClient` 提供的原生 carrier 接口，不读取原版私有 `dist/` 内部文件）。原版 Remote 自身的兼容声明不变。升级 DSH 或 Remote 后，请先在自己的设备组合上验证。开发和测试使用 **Node.js 24 及以上、pnpm 11.28.5**。
+当前版本为 **0.1.28**，包名为 `@local/dsh-remote-enhanced`，`private: true`。增强包不声明 `engines.dsh`，对 `ds-harness-remote` 的 peer 要求为 `*`。自检只报告 DSH 和 Remote 的版本号，不按版本拦截；实际仍需启用原版 Remote，并具备所用功能要求的原生连接接口（`dsHarnessRemoteClient` 提供的原生 carrier 接口，不读取原版私有 `dist/` 内部文件）。原版 Remote 自身的兼容声明不变。升级 DSH 或 Remote 后，请先在自己的设备组合上验证。开发和测试使用 **Node.js 24 及以上、pnpm 11.28.5**。
+
+0.1.28 修复新版工作区漏掉环境信息、已归档会话混入“未分组”的问题。本机先显示，远端工作区和归档状态到达后再展示对应目录。兼容旧版单目录工作区，兼容目录只读；无所属电脑标识的目录检查遇到远端路径时跳过。升级后若原侧栏已停止更新，请刷新界面。可在提供环境模型的 Desktop 用 `pwsh -NoProfile -File scripts/installed-workspaces.ps1` 离线验证原生分组。
 
 0.1.27 修复 Windows 远端聊天内图片、文件卡片和下载使用正斜杠盘符时被误拒的问题。只在读取时统一盘符路径的分隔符，旧消息也适用。仍由原版 Remote 按所属会话授权：0.6.11 读取工作区外普通文件需要完全权限，目录、受保护路径和链接限制不变。`resourceCheck` 在列目录被路径策略拒绝后会单独核对文件元数据。
 

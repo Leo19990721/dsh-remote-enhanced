@@ -64,7 +64,7 @@ const { once } = require('node:events');
       }
       return { ok: true, value: undefined };
     },
-    async open(endpoint, payload, signal) { return (async function* () {
+    async open(endpoint, payload, signal, nativeMux = false) { return (async function* () {
       calls.push([hostId, endpoint, payload]);
       if (hostId === 'remote' && !remoteOnline) throw new Error('HOST_OFFLINE');
       let close;
@@ -86,7 +86,19 @@ const { once } = require('node:events');
           if (cursor === 1) { yield record(1); remoteRecords.push(record(2)); yield record(2); }
         }
         else if (endpoint === 'session/control') yield { type: 'baseline', value: { projections: {} } };
-        else if (endpoint === 'workspace/follow') yield { type: 'baseline', value: { items: [{ workspaceId: 'w', title: 'Desktop', path: 'C:/Desktop', sessionIds: ['same', ...hostId === 'remote' && lateCatalog ? ['late'] : []] }], archivedSessionIds: [], pinnedSessionIds: [] } };
+        else if (endpoint === 'workspace/follow') {
+          const dates = { createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' };
+          // Before migration the native controller must receive its own wire format.
+          // After migration the synthetic remote still speaks the legacy protocol.
+          const modern = (nativeMux || hostId === 'local') && descriptors.has('workspace/updateEnvironment');
+          const row = { ...dates, workspaceId: 'w', title: 'Desktop', path: 'C:/Desktop', sessionIds: ['same', ...hostId === 'remote' && lateCatalog ? ['late'] : []] };
+          const value = { items: [row], archivedSessionIds: [], pinnedSessionIds: [] };
+          if (modern) {
+            row.defaultEnvironmentId = 'env-w';
+            value.environments = [{ ...dates, environmentId: 'env-w', resources: [{ kind: 'dir', path: row.path }] }];
+          }
+          yield { type: 'baseline', value };
+        }
         const reason = await ended;
         if (reason instanceof Error) throw reason;
         if (!signal.aborted && hostId === 'remote') throw new Error('synthetic remote disconnect');
@@ -127,7 +139,7 @@ const { once } = require('node:events');
         if (m.type === 'cancel') { streams.get(m.streamId)?.abort(); return; }
         if (m.type !== 'open') return;
         const stop = new AbortController(); streams.set(m.streamId, stop);
-        void (async () => { try { for await (const value of await raw('remote').open(m.endpoint, m.payload, stop.signal)) if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'item', streamId: m.streamId, value })); } finally { streams.delete(m.streamId); } })();
+        void (async () => { try { for await (const value of await raw('remote').open(m.endpoint, m.payload, stop.signal, true)) if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'item', streamId: m.streamId, value })); } finally { streams.delete(m.streamId); } })();
       });
       ws.once('close', () => { for (const control of streams.values()) control.abort(); });
     });
@@ -169,16 +181,17 @@ const { once } = require('node:events');
     const before = sessions.retain('same', { source: 'mainView' }); await before.ready;
     const binding = before.binding;
     assert.ok(sockets.some(url => url.includes('/api/remote.mux')));
+    // The installed 0.4 ModelDirectoryResolver injects locale at activation.
+    const uiSetup = ctx.plugin({ apply(scope) {
+      scope.provide('slots', { entries: () => [], inject(_key, factory) { scope.effect(factory); }, subscribe: () => () => {} });
+      scope.provide('locale', { register: () => () => {}, bind: () => key => key });
+    } }); fibers.push(uiSetup); await uiSetup.inertia;
     const models = browserModule('@deepseek-ai/dsh-client-ui-model-selection', { ...modules, '@deepseek-ai/dsh-client-ui-primitives': {}, '@deepseek-ai/dsh-client-ui-primitives/client': {}, '@deepseek-ai/dsh-util-values': r('@deepseek-ai/dsh-util-values') });
     const modelFiber = ctx.plugin(models.ModelDirectoryResolver); fibers.push(modelFiber); await modelFiber.inertia; assert.equal(modelFiber.state, 2);
     const resolver = ctx.get('modelDirectories'), rawResolver = resolver[Symbol.for('cordis.original')];
     const nativeFor = rawResolver.directoryFor, a = resolver.directoryFor('same'), nativeCatalog = a.catalog;
     phase = 'native selector ready before hot mount';
     await wait(() => a.store.getSnapshot().routable);
-    const uiSetup = ctx.plugin({ apply(scope) {
-      scope.provide('slots', { entries: () => [], inject(_key, factory) { scope.effect(factory); }, subscribe: () => () => {} });
-      scope.provide('locale', { register: () => () => {}, bind: () => key => key });
-    } }); fibers.push(uiSetup); await uiSetup.inertia;
     // Execute the generated production client entry, including its recovery
     // listener. Only transport URLs and empty UI slots are synthetic.
     // Keep the first aggregate responses local-only: the initial remote

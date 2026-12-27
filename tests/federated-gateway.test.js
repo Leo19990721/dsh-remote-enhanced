@@ -16,7 +16,7 @@ function fixture(baseHost = 'local') {
     },
     async open(endpoint, _payload, signal) { return (async function* () {
       if (endpoint === 'session/follow') { yield { type: 'snapshot', header: { id: 'same' }, records: [{ type: 'event', event: { type: 'user/message', data: { text: 'same', sessionId: 'opaque' } } }] }; return; }
-      if (endpoint === 'workspace/follow') yield { type: 'baseline', value: { items: [{ workspaceId: 'w', title: 'Desktop', path: 'C:/Desktop', sessionIds: ['same'] }], archivedSessionIds: [], pinnedSessionIds: [] } };
+      if (endpoint === 'workspace/follow') yield { type: 'baseline', value: { items: [{ workspaceId: 'w', title: 'Desktop', path: 'C:/Desktop', sessionIds: ['same'], createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' }], archivedSessionIds: [], pinnedSessionIds: [] } };
       else if (endpoint === 'session/control') yield { type: 'baseline', value: { projections: { same: { asOfSeq: 0, values: { title: 'same' } } } } };
       else if (endpoint === '$events') { yield { type: 'ready', clientId: 'client-' + hostId, host: { home: 'C:/' } }; yield { type: 'waterfall', agentId: 'same', event: 'approval/request', eventId: 'event', request: { title: 'Keep unchanged' } }; }
       await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));

@@ -32,39 +32,68 @@ export async function abortable(signal, run) {
   } finally { signal.removeEventListener('abort', abort); }
 }
 
-export async function* combineBaselines(participants, endpoint, payload, signal, { map, merge, changed = () => {}, failed = () => {} }) {
+export async function* combineBaselines(participants, endpoint, payload, signal, { map, merge, changed = () => {}, failed = () => {}, delivered = () => {}, retained, onDirectory }) {
   const stop = new AbortController(), active = AbortSignal.any([signal, stop.signal]);
   const queue = new StreamQueue(), states = new Map(), joined = [], tasks = []; let published = false;
-  const current = () => joined.flatMap(host => states.has(host.hostId) ? [states.get(host.hostId)] : []);
+  // A reconnect's local baseline must not orphan rows already visible in this view.
+  const rejected = new Set();
+  const pumps = new Map();
+  function snapshot(type) {
+    const rows = new Map();
+    for (const { hostId } of joined) {
+      const state = states.get(hostId) ?? retained?.get(hostId);
+      if (state) rows.set(hostId, state);
+    }
+    for (const [id, state] of retained || []) if (!rows.has(id)) rows.set(id, state);
+    queue.push({ type, rows });
+  }
   const pump = participant => (async () => {
     let iterator, opened = false;
+    const controller = new AbortController();
+    pumps.set(participant.hostId, controller);
+    const running = AbortSignal.any([active, controller.signal]);
     try {
-      const source = participant.open(endpoint, payload, active);
+      const source = participant.open(endpoint, payload, running);
       iterator = source[Symbol.asyncIterator]();
       for (;;) {
         const next = await iterator.next();
-        if (next.done) break;
+        if (next.done || running.aborted) break;
         if (!opened && next.value?.type !== 'baseline') throw new Error('DOMAIN_BASELINE_REQUIRED');
         opened = true;
         const frame = map(participant, next.value);
-        states.set(participant.hostId, reduceState(endpoint, states.get(participant.hostId), frame));
-        changed(participant.hostId, states.get(participant.hostId));
+        const nextState = reduceState(endpoint, states.get(participant.hostId), frame);
+        changed(participant.hostId, nextState, frame, states.get(participant.hostId) ?? retained?.get(participant.hostId));
+        states.set(participant.hostId, nextState);
         if (!published) {
           if (!states.has('local')) continue;
-          published = true; queue.push({ type: 'baseline', value: merge(current()) });
-        } else if (endpoint === 'workspace/follow') queue.push({ type: 'replace', value: merge(current()) });
+          snapshot('baseline'); published = true;
+        } else if (endpoint === 'workspace/follow') snapshot('replace');
         else if (frame.type === 'baseline') {
           for (const [sessionId, block] of Object.entries(frame.value.projections)) if (block.asOfSeq >= 0) queue.push({ type: 'projection', sessionId, seq: block.asOfSeq, changes: Object.entries(block.values).map(([key, val]) => ({ key, val })) });
         } else queue.push(frame);
       }
-      if (!active.aborted) throw new Error('DOMAIN_STREAM_ENDED');
+      if (!running.aborted) throw new Error('DOMAIN_STREAM_ENDED');
     } catch (error) {
-      if (!active.aborted) {
+      if (!running.aborted) {
         if (participant.hostId === 'local') queue.end(error);
-        else failed(participant.hostId, error);
+        else {
+          rejected.add(participant.hostId); states.delete(participant.hostId);
+          failed(participant.hostId, error);
+          if (published && endpoint === 'workspace/follow') snapshot('replace');
+        }
       }
-    } finally { await iterator?.return?.(); await participant.release?.(); }
+    } finally { controller.abort(); await iterator?.return?.(); await participant.release?.(); }
   })();
+  const unsubscribe = onDirectory?.(allowed => {
+    if (active.aborted) return;
+    let removed = false;
+    for (const id of new Set([...pumps.keys(), ...retained.keys()])) {
+      if (id === 'local' || allowed.has(id) || rejected.has(id)) continue;
+      rejected.add(id); states.delete(id); pumps.get(id)?.abort();
+      failed(id, { code: 'DEVICE_REVOKED' }); removed = true;
+    }
+    if (removed && published) snapshot('replace');
+  });
   const enroll = async () => {
     const source = typeof participants === 'function' ? participants(active) : participants;
     for await (const participant of source) {
@@ -74,8 +103,17 @@ export async function* combineBaselines(participants, endpoint, payload, signal,
     }
   };
   const discovery = enroll().catch(error => { if (!active.aborted) queue.end(error); });
-  try { yield* queue.iterate(active); }
-  finally { stop.abort(); queue.end(); await discovery; await Promise.allSettled(tasks); }
+  try {
+    for await (const item of queue.iterate(active)) {
+      if (!(item.rows instanceof Map)) { yield item; continue; }
+      for (const id of rejected) item.rows.delete(id);
+      yield { type: item.type, value: merge([...item.rows.values()]) };
+      // The transport requests the next item only after writing this frame.
+      for (const id of rejected) item.rows.delete(id);
+      if (!active.aborted) delivered(item.rows);
+    }
+  }
+  finally { unsubscribe?.(); stop.abort(); queue.end(); await discovery; await Promise.allSettled(tasks); }
 }
 
 export function pause(ms, signal) {
@@ -90,6 +128,12 @@ function reduceState(endpoint, previous, frame) {
   if (frame.type === 'baseline' || frame.type === 'replace') return frame.value;
   if (endpoint !== 'workspace/follow') return previous;
   switch (frame.type) {
+    case 'environment': {
+      const rows = previous.environments || [];
+      const index = rows.findIndex(row => row.environmentId === frame.environment.environmentId);
+      return { ...previous, environments: index < 0 ? [...rows, frame.environment] : rows.with(index, frame.environment) };
+    }
+    case 'environmentRemoved': return { ...previous, environments: (previous.environments || []).filter(row => row.environmentId !== frame.environmentId) };
     case 'upsert': {
       const index = previous.items.findIndex(row => row.workspaceId === frame.workspace.workspaceId);
       const items = index >= 0

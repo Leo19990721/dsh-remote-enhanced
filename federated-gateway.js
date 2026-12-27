@@ -7,15 +7,19 @@ import { hostConnectionError, retryableHostError, connectionIssue } from './fede
 import { forwardSubscriptionQuota, resolveRemoteQuotaPort } from './federated-quota.js';
 import { uploadLocalMentions } from './federated-mentions.js';
 import { ListReads } from './federated-list-read.js';
+import { checkWorkspaceState, mergeWorkspaces, legacyEnvironment, isLegacyEnvironment } from './federated-workspaces.js';
 
 const EMPTY = () => new AbortController().signal;
 export class FederatedGateway {
-  constructor({ local, channels, hosts, descriptor, officeKit, baseHost = 'local', lifetime = EMPTY(), remoteQuotaPort }) {
+  constructor({ local, channels, hosts, descriptor, officeKit, baseHost = 'local', lifetime = EMPTY(), remoteQuotaPort, requireWorkspace = false }) {
     Object.assign(this, { local, channels, hosts, descriptor, officeKit, baseHost, lifetime, remoteQuotaPort: resolveRemoteQuotaPort(remoteQuotaPort) });
     this.identities = new SurfaceIdentities(baseHost);
     this.events = new FederatedEvents(this);
     this.hostNames = new Map();
     this.workspaceStates = new Map();
+    this.workspaceDirectories = new Set();
+    this.catalogEpoch = new Map();
+    this.requireWorkspace = requireWorkspace;
     this.streamStates = new Map();
     this.statuses = new Map(); this.statusListeners = new Set();
     this.catalogs = new Map(); this.catalogInflight = undefined; this.catalogReads = new Map(); this.catalogErrors = new Map();
@@ -36,6 +40,12 @@ export class FederatedGateway {
     }));
     if (descriptor?.invocation?.kind === 'context' && ['session', 'agent'].includes(descriptor.invocation.context)) fields.push({ wire: descriptor.invocation.wire, kind: 'session' });
     const result = mapInput(this.identities, payload.args, fields);
+    if (endpoint === 'workspace/updateEnvironment') {
+      const id = payload.args.request?.environmentId;
+      if (isLegacyEnvironment(id)) throw Object.assign(new Error('Legacy workspace folders are read-only.'), { code: 'workspace/environment-readonly' });
+      const target = this.identities.decode(id, 'environment');
+      if (target.hostId !== result.hostId || target.id !== result.args.request?.environmentId) throw new Error('INVALID_ENVIRONMENT_ROUTE');
+    }
     const args = result.hostId === 'local' ? result.args : remoteFileArgs(endpoint, result.args);
     return { hostId: result.hostId, payload: { ...payload, args }, descriptor };
   }
@@ -92,6 +102,19 @@ export class FederatedGateway {
     const running = this.catalogStatus.get(hostId)?.get(row.sessionId)?.running ?? row.running;
     return this.summary(hostId, running === row.running ? row : { ...row, running });
   }
+  canList(hostId) {
+    return !this.requireWorkspace || hostId === 'local' || this.workspaceStates.has(hostId);
+  }
+  publishRows(hostId) {
+    const items = this.catalogs.get(hostId);
+    if (items && this.canList(hostId)) this.events.publishCatalog(hostId, items.map(row => this.catalogSummary(hostId, row)));
+  }
+  withdrawRows(id) {
+    this.catalogEpoch.set(id, (this.catalogEpoch.get(id) ?? 0) + 1);
+    this.endCatalogGeneration(id);
+    this.catalogs.delete(id);
+    this.events.publishCatalog(id, []);
+  }
   async *statusStream(signal) {
     const queue = new StreamQueue(), listener = value => queue.push(value);
     this.statusListeners.add(listener);
@@ -104,7 +127,19 @@ export class FederatedGateway {
       const hosts = await abortable(active, () => this.hosts(active));
       for (const host of hosts) this.hostNames.set(host.hostId, host.name);
       return hosts;
-    } catch { signal.throwIfAborted(); return fallback; }
+    } catch (error) {
+      signal.throwIfAborted();
+      if (['DEVICE_REVOKED', 'AUTHORIZATION_REVOKED'].includes(error?.code)) {
+        const empty = new Set();
+        if (this.discovery) this.discovery.authorized = empty;
+        for (const update of this.workspaceDirectories) update(empty);
+        for (const id of new Set([...this.workspaceStates.keys(), ...this.catalogs.keys(), ...this.catalogReads.keys()])) {
+          if (id !== 'local') { this.workspaceStates.delete(id); this.withdrawRows(id); }
+        }
+        return [];
+      }
+      return fallback;
+    }
   }
   refreshCatalog(hostId, payload, peer) {
     this.owner(peer);
@@ -143,7 +178,7 @@ export class FederatedGateway {
         }
         this.catalogs.set(hostId, items); this.catalogErrors.delete(hostId);
         if (this.statuses.get(hostId) === true) this.freshCatalogs.add(hostId);
-        this.events.publishCatalog(hostId, items.map(row => this.catalogSummary(hostId, row)));
+        this.publishRows(hostId);
         return true;
       } catch (error) {
         if (this.catalogReads.get(hostId) !== job) return false;
@@ -188,7 +223,7 @@ export class FederatedGateway {
     const job = (async () => {
       const hosts = await this.directory(signal);
       // Catalog presence may lag a live authenticated event carrier.
-      const known = new Set([...hosts.filter(host => host.online).map(host => host.hostId), ...[...this.statuses].filter(([, online]) => online).map(([id]) => id)]);
+      const known = new Set([...hosts.filter(host => host.online).map(host => host.hostId), ...[...this.statuses].filter(([id, online]) => online && this.canList(id)).map(([id]) => id)]);
       known.delete('local');
       await Promise.all([...known].map(hostId => this.refreshCatalog(hostId, payload, peer)));
     })().catch(() => {}).finally(() => { if (this.catalogInflight === job) this.catalogInflight = undefined; });
@@ -212,7 +247,7 @@ export class FederatedGateway {
     const budget = 75 - (performance.now() - started);
     if (budget > 0) await Promise.race([refreshing, pause(budget, signal)]);
     signal.throwIfAborted();
-    const rows = [...this.catalogs].map(([hostId, items]) => ({ hostId, items }));
+    const rows = [...this.catalogs].filter(([hostId]) => this.canList(hostId)).map(([hostId, items]) => ({ hostId, items }));
     if (local.ok) rows.unshift({ hostId: 'local', items: local.value.items });
     rows.sort((a, b) => Number(b.hostId === this.baseHost) - Number(a.hostId === this.baseHost));
     if (!rows.length) return local;
@@ -233,7 +268,13 @@ export class FederatedGateway {
       const polling = AbortSignal.any([stop.signal, this.lifetime]);
       void (async () => {
         while (!polling.aborted) {
-          discovery.hosts = await this.directory(polling, discovery.hosts);
+          const hosts = await this.directory(polling, discovery.hosts);
+          if (polling.aborted) return;
+          if (hosts !== discovery.hosts) {
+            discovery.authorized = new Set(hosts.map(h => h.hostId));
+            for (const update of this.workspaceDirectories) update(discovery.authorized);
+          }
+          discovery.hosts = hosts;
           for (const listener of listeners) listener.push(discovery.hosts);
           await pause(5000, polling);
         }
@@ -295,6 +336,17 @@ export class FederatedGateway {
     this.owner(peer); signal.throwIfAborted();
     if (endpoint === '$events/result') return this.events.answer(payload, signal, peer);
     if (endpoint === 'session/list') return this.list(payload, signal, peer);
+    if (endpoint === 'workspace/checkResources') {
+      // The native request has no owner id. Never send another machine's
+      // folders to the default Host, even if both computers use the same path.
+      const paths = payload.args.request.resources.map(r => r.path);
+      const owns = (state, path) => state?.items.some(w => w.path === path)
+        || state?.environments?.some(e => e.resources.some(r => r.path === path));
+      if (!paths.length || !paths.every(path => owns(this.workspaceStates.get(this.baseHost), path))
+        || [...this.workspaceStates].some(([id, state]) => id !== this.baseHost && paths.some(path => owns(state, path)))) {
+        return { ok: false, error: { code: 'session-hosts/owner-required', message: 'Folder check requires a known computer.', details: {} } };
+      }
+    }
     if (endpoint === 'session/search') {
       const hosts = [{ hostId: 'local', online: true }, ...(await this.directory(signal)).filter(host => host.online)];
       hosts.sort((a, b) => Number(b.hostId === this.baseHost) - Number(a.hostId === this.baseHost));
@@ -360,12 +412,58 @@ export class FederatedGateway {
             open(_endpoint, _payload, streamSignal) { return owner.openHost(host, _endpoint, _payload, streamSignal, peer); },
           };
         };
+        if (endpoint === 'workspace/follow') {
+          const generation = owner.workspaceGeneration = Symbol();
+          const refresh = new Map();
+          const current = () => owner.workspaceGeneration === generation && !signal.aborted;
+          yield* combineBaselines(participants, endpoint, payload, signal, {
+            retained: owner.workspaceStates,
+            onDirectory: update => {
+              owner.workspaceDirectories.add(update);
+              if (owner.discovery?.authorized) update(owner.discovery.authorized);
+              return () => owner.workspaceDirectories.delete(update);
+            },
+            map: (host, frame) => owner.frame(host, endpoint, frame),
+            changed: (id, state, frame, previous) => {
+              checkWorkspaceState(state);
+              if (id === 'local' && current()) owner.modernWorkspaces = Array.isArray(state.environments);
+              if (id !== 'local' && previous && current() && ['replace', 'baseline'].includes(frame.type)) {
+                // A replacement may narrow access. Discard the old list before
+                // using the new membership; only a fresh read can prove orphans.
+                const kept = new Set(state.items.flatMap(w => w.sessionIds));
+                if (previous.items.some(w => w.sessionIds.some(s => !kept.has(s)))) {
+                  owner.withdrawRows(id);
+                  refresh.set(id, state);
+                }
+              }
+            },
+            merge: values => mergeWorkspaces(values, owner.modernWorkspaces),
+            delivered: states => {
+              if (!current()) return;
+              for (const id of owner.workspaceStates.keys()) if (!states.has(id)) owner.workspaceStates.delete(id);
+              for (const [id, state] of states) {
+                const first = !owner.workspaceStates.has(id);
+                owner.workspaceStates.set(id, state);
+                if (refresh.get(id) === state) {
+                  refresh.delete(id);
+                  void owner.refreshCatalog(id, { args: { _request: {} } }, peer).catch(() => {});
+                }
+                if (first && id !== 'local' && owner.requireWorkspace) owner.publishRows(id);
+              }
+            },
+            failed: (id, error) => {
+              if (!current()) return;
+              const stream = owner.streamStates.get(id);
+              if (stream?.get(endpoint)?.state !== 'failed') stream?.set(endpoint, { state: 'failed', at: Date.now(), code: error?.code === 'DEVICE_REVOKED' ? 'DEVICE_REVOKED' : 'INVALID_WORKSPACE_FRAME' });
+              owner.workspaceStates.delete(id);
+              owner.withdrawRows(id);
+            },
+          });
+          return;
+        }
         yield* combineBaselines(participants, endpoint, payload, signal, {
           map: (host, frame) => owner.frame(host, endpoint, frame),
-          changed: endpoint === 'workspace/follow' ? (hostId, state) => owner.workspaceStates.set(hostId, state) : undefined,
-          merge: values => endpoint === 'workspace/follow'
-            ? { items: values.flatMap(value => value.items), archivedSessionIds: values.flatMap(value => value.archivedSessionIds), pinnedSessionIds: values.flatMap(value => value.pinnedSessionIds) }
-            : { projections: Object.assign({}, ...values.map(value => value.projections)) },
+          merge: values => ({ projections: Object.assign({}, ...values.map(value => value.projections)) }),
         });
         return;
       }
@@ -448,12 +546,19 @@ export class FederatedGateway {
   workspace(host, row) {
     const name = host.name || this.hostNames.get(host.hostId) || host.hostId;
     if (host.name) this.hostNames.set(host.hostId, host.name);
-    return { ...row, workspaceId: this.identities.encode(host.hostId, 'workspace', row.workspaceId), title: host.hostId === 'local' ? row.title : `${row.title}（${name}）`, sessionIds: row.sessionIds.map(id => this.identities.encode(host.hostId, 'session', id)) };
+    return { ...row, workspaceId: this.identities.encode(host.hostId, 'workspace', row.workspaceId),
+      ...(row.defaultEnvironmentId === undefined ? {} : { defaultEnvironmentId: this.identities.encode(host.hostId, 'environment', row.defaultEnvironmentId) }),
+      title: host.hostId === 'local' ? row.title : `${row.title}（${name}）`, sessionIds: row.sessionIds.map(id => this.identities.encode(host.hostId, 'session', id)) };
   }
   result(hostId, endpoint, value, descriptor = this.descriptor(endpoint)) {
     const mapped = mapSchema(value, schemaOf(descriptor?.result), (kind, id) => this.identities.encode(hostId, kind, id));
     if (['session/page', 'session/history'].includes(endpoint) && value?.header) return { ...mapped, records: value.records, header: { ...value.header, id: this.identities.encode(hostId, 'session', value.header.id), ...(value.header.parentSession === undefined ? {} : { parentSession: this.identities.encode(hostId, 'session', value.header.parentSession) }) } };
-    if (endpoint.startsWith('workspace/') && value?.workspace) return { ...mapped, workspace: this.workspace({ hostId }, value.workspace) };
+    if (endpoint.startsWith('workspace/') && value?.workspace) {
+      const workspace = this.workspace({ hostId }, value.workspace);
+      if (this.modernWorkspaces && workspace.defaultEnvironmentId === undefined) workspace.defaultEnvironmentId = legacyEnvironment(workspace.workspaceId);
+      if (this.modernWorkspaces === false) delete workspace.defaultEnvironmentId;
+      return { ...mapped, workspace };
+    }
     return mapped;
   }
   projection(hostId, value, descriptor) {
@@ -486,7 +591,13 @@ export class FederatedGateway {
     const sessionId = id => this.identities.encode(host.hostId, 'session', id);
     const workspaceId = id => this.identities.encode(host.hostId, 'workspace', id);
     if (endpoint === 'workspace/follow') {
-      if (frame.type === 'baseline' || frame.type === 'replace') return { ...frame, value: { ...frame.value, items: frame.value.items.map(row => this.workspace(host, row)), archivedSessionIds: frame.value.archivedSessionIds.map(sessionId), pinnedSessionIds: frame.value.pinnedSessionIds.map(sessionId) } };
+      const environmentId = id => this.identities.encode(host.hostId, 'environment', id);
+      const environment = env => ({ ...env, environmentId: environmentId(env.environmentId) });
+      if (frame.type === 'baseline' || frame.type === 'replace') return { ...frame, value: { ...frame.value, items: frame.value.items.map(row => this.workspace(host, row)),
+        ...(frame.value.environments === undefined ? {} : { environments: frame.value.environments.map(environment) }),
+        archivedSessionIds: frame.value.archivedSessionIds.map(sessionId), pinnedSessionIds: frame.value.pinnedSessionIds.map(sessionId) } };
+      if (frame.type === 'environment') return { ...frame, environment: environment(frame.environment) };
+      if (frame.type === 'environmentRemoved') return { ...frame, environmentId: environmentId(frame.environmentId) };
       if (frame.type === 'upsert') return { ...frame, workspace: this.workspace(host, frame.workspace) };
       if (frame.type === 'remove') return { ...frame, workspaceId: workspaceId(frame.workspaceId) };
       if (frame.type === 'order') return { ...frame, workspaceIds: frame.workspaceIds.map(workspaceId) };

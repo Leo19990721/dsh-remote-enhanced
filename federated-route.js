@@ -79,7 +79,7 @@ export function registerFederatedRoute(ctx, options) {
       if (endpoint === 'attach') {
         const baseHost = typeof args.baseHost === 'string' && args.baseHost ? args.baseHost : options.baseHost();
         const viewId = randomUUID(), viewStop = new AbortController();
-        const gateway = new FederatedGateway({ ...options, baseHost, lifetime: AbortSignal.any([viewStop.signal, peer.signal, lifetime.signal]) });
+        const gateway = new FederatedGateway({ ...options, baseHost, requireWorkspace: true, lifetime: AbortSignal.any([viewStop.signal, peer.signal, lifetime.signal]) });
         const previews = options.createPreview ? new SessionPreviews(gateway, peer, options.createPreview, AbortSignal.any([viewStop.signal, peer.signal, lifetime.signal]), { filePreviewTargets: options.filePreviewTargets }) : undefined;
         views.set(viewId, { peer, gateway, previews, stop: viewStop, touched: Date.now(), sockets: 0 });
         result = { ok: true, value: { viewId, baseHost } };
@@ -160,6 +160,8 @@ export function registerFederatedRoute(ctx, options) {
         reading: view.gateway.catalogReads.has(hostId), ...view.gateway.catalogErrors.get(hostId),
         ...(view.gateway.catalogTimings.has(hostId) ? { timing: view.gateway.catalogTimings.get(hostId) } : {}),
         workspaceRows: view.gateway.workspaceStates.get(hostId)?.items.length || 0,
+        workspaceReady: view.gateway.workspaceStates.has(hostId),
+        archivedRows: view.gateway.workspaceStates.get(hostId)?.archivedSessionIds.length || 0,
         workspaceSessions: view.gateway.workspaceStates.get(hostId)?.items.reduce((total, row) => total + row.sessionIds.length, 0) || 0,
         streams: Object.fromEntries(view.gateway.streamStates.get(hostId) || []),
       };
