@@ -2,6 +2,7 @@ import { UnifiedCatalog, CatalogError } from './catalog.js';
 import { createRemoteReader, loadWebSocketServer, loadLoopbackPreview, REMOTE_CLIENT_SERVICE } from './remote-adapter.js';
 import { registerOwnerRoute } from './owner-route.js';
 import { createFederatedRuntime } from './federated-runtime.js';
+import { installDelivery } from './federated-delivery.js';
 import { registerFederatedRoute } from './federated-route.js';
 import { checkSessionResources } from './federated-resource-check.js';
 import { registerChildControl } from './federated-child-control.js';
@@ -11,10 +12,11 @@ import { resolveRemoteQuotaPort } from './federated-quota.js';
 export const inject = ['connection', 'webServer', 'workspaceRegistry', 'sessionController', 'remoteAccess', REMOTE_CLIENT_SERVICE, 'tools', 'typert', 'fileUploads', 'commands', 'subagents'];
 export const RPC_CHANNEL = '/dsh-remote-workspaces';
 // Stamped by build-client.mjs. Keep this in the Host entry, not a cached dependency.
-export const RUNTIME_VERSION = '0.1.28';
+export const RUNTIME_VERSION = '0.1.29';
 export async function apply(ctx, config = {}) {
   const remoteQuotaPort = resolveRemoteQuotaPort(config.remoteQuotaPort);
   await assertInstallation(ctx, RUNTIME_VERSION);
+  installDelivery(ctx, () => ctx.get(REMOTE_CLIENT_SERVICE));
   ctx.inject(['sessionProjections', 'loader'], registerForkBoundary);
   registerChildControl(ctx);
   const federation = createFederatedRuntime(ctx);

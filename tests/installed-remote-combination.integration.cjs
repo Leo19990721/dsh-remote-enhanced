@@ -517,21 +517,26 @@ function createLoopbackHandler(allowedPorts) {
         taskProbe = 'live';
         const live = await task.execute({ ...target, requestId: receipt.requestId, timeoutMs: 2000 }, { signal: peer.signal, agent: {} });
         assert.deepEqual(live, answer);
-        // Only the native prompt route can pass steer. Simulate same-turn
-        // admission in memory; no real Agent or timing guarantee is involved.
+        // Exercise the actual runtime and bridge through the Enhanced tool.
+        const { installDelivery } = await loadCandidate('federated-delivery.js');
+        const definition = { description: 'stock', parameters: { properties: { operationId: { type: 'string' } } },
+          execute: (args, exec) => realClientRuntime.runSessionTool('remote_send_message', args, exec.signal) };
+        let restore;
+        installDelivery({ effect(fn) { restore = fn(); }, on() {}, tools: { getRegistration: () => definition } }, () => realClientRuntime);
+        const queued = await definition.execute({ ...target, operationId: 'explicit_queue_001', message: 'later', mode: 'queue' }, peer);
+        assert.equal(queued.status, 'accepted');
+        assert.equal(taskRows[1].event.data.source.rpcId, queued.requestId);
         taskProbe = 'steer';
-        const request = { sessionId: remoteSessionUuid, requestId: crypto.randomUUID(), mode: 'steer', content: [{ type: 'text', text: 'synthetic' }] };
-        await realClientRuntime.withToolRemote(target.hostId, peer.signal, async remoteHost => {
-          const gateway = realClientRuntime.remoteTypertGateway(remoteHost);
-          assert.equal((await gateway.dispatch('session/prompt', { args: { request } }, peer.signal)).ok, true);
-        });
-        const shared = await task.execute({ ...target, requestId: receipt.requestId }, { signal: peer.signal, agent: {} });
+        const request = await definition.execute({ ...target, operationId: 'default_steer_001', message: 'synthetic' }, peer);
+        restore();
+        assert.equal(request.status, 'accepted');
+        const shared = await task.execute({ ...target, requestId: queued.requestId }, { signal: peer.signal, agent: {} });
         assert.equal(shared.status, 'shared_turn');
         assert.deepEqual(await task.execute({ ...target, requestId: request.requestId }, { signal: peer.signal, agent: {} }), shared);
         const history = await realClientRuntime.runSessionTool('remote_read_session', { ...target, cursor: shared.readCursor }, peer.signal);
         assert.deepEqual(history.records.map(r => r.seq), [0, 1, 2, 3]);
       } finally { taskProbe = false; }
-      console.log('PASS synthetic queue-only send tool, live wait, native steer transport and shared receipt read cursor');
+      console.log('PASS stock validation, explicit queue, enhanced default steer, live wait and shared receipt read cursor');
 
       const checked = await selfCheck(strictCtx, federation, { hostId: 'host-remote' }, peer.signal, RUNTIME_VERSION);
       assert.equal(checked.hosts[0].checks.find(c => c.id === 'connection').state, 'pass');

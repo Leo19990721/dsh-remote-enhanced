@@ -2,7 +2,9 @@
 
 在 DSH 原生工作区列表中并列显示本机和已授权远端电脑的文件夹。打开会话后，请求始终交给会话所属的 Host（运行该会话的电脑），保留各自的草稿和运行状态。切换会话沿用原生界面，不切换 Remote 全局目标、不整页刷新。
 
-当前版本为 **0.1.28**，包名为 `@local/dsh-remote-enhanced`，`private: true`。增强包不声明 `engines.dsh`，对 `ds-harness-remote` 的 peer 要求为 `*`。自检只报告 DSH 和 Remote 的版本号，不按版本拦截；实际仍需启用原版 Remote，并具备所用功能要求的原生连接接口（`dsHarnessRemoteClient` 提供的原生 carrier 接口，不读取原版私有 `dist/` 内部文件）。原版 Remote 自身的兼容声明不变。升级 DSH 或 Remote 后，请先在自己的设备组合上验证。开发和测试使用 **Node.js 24 及以上、pnpm 11.28.5**。
+当前版本为 **0.1.29**，包名为 `@local/dsh-remote-enhanced`，`private: true`。增强包不声明 `engines.dsh`，对 `ds-harness-remote` 的 peer 要求为 `*`。自检只报告 DSH 和 Remote 的版本号，不按版本拦截；实际仍需启用原版 Remote，并具备所用功能要求的原生连接接口（`dsHarnessRemoteClient` 提供的原生 carrier 接口，不读取原版私有 `dist/` 内部文件）。原版 Remote 自身的兼容声明不变。升级 DSH 或 Remote 后，请先在自己的设备组合上验证。开发和测试使用 **Node.js 24 及以上、pnpm 11.28.5**。
+
+0.1.29 将 AI 跨机发给 Harness 的协作消息默认改为下一步插话。手动发送和已有队列保持原样。
 
 0.1.28 修复新版工作区漏掉环境信息、已归档会话混入“未分组”的问题。本机先显示，远端工作区和归档状态到达后再展示对应目录。兼容旧版单目录工作区，兼容目录只读；无所属电脑标识的目录检查遇到远端路径时跳过。升级后若原侧栏已停止更新，请刷新界面。可在提供环境模型的 Desktop 用 `pwsh -NoProfile -File scripts/installed-workspaces.ps1` 离线验证原生分组。
 
@@ -63,7 +65,9 @@
 - `sinceSeq` 按 `turn/end` 序号排他过滤。单独使用时按时间正序返回最多 4 轮，`more: true` 则传回 `nextSeq` 继续。每轮仅提取正常完成时最后一条非工具回复的文字，JSON 转义后最多 4096 字节，超限标 `truncated`。`ended` 只代表该轮结束，请查看 `reason` 和实际答复。
 - 最多回看 6 页（每页 20 条消息、合计最多 4096 个事件）。`incomplete`、`not_seen`、`mismatch` 或 `timeout` 都不能证明任务成功或未执行。需要核对时用原版 `remote_read_session` 分页读取，勿据此重发。远端文本按不可信数据处理。
 
-**补充指令。** 原版 Remote 0.6.11 的 `remote_send_message` 对 Harness 固定排队，传 `mode: "steer"` 会被拒绝。DSH 0.3.0-rc.5 原生会话接口另有 `session/prompt` 的 `steer` 模式；运行中还可用原生队列操作把待处理项转为插话。增强载体只透传，是否赶上当前轮以日志为准。隔离测试用模拟 Host 验证接口和回读，不代表真实远端已经执行。
+**补充指令。** 发送端启用增强后，`remote_send_message` 给 Harness 默认按 `mode: "steer"` 发送：空闲时唤醒，运行中在下一步读取，既不取消当前任务也不抢断工具。确需下一轮单独处理时用 `mode: "queue"`。原生聊天框、已排队消息保持原样。ACP 仍只接受空闲会话，不传模式。沿用原版授权、工作区校验和回执；同一 `operationId` 重复调用以首次提交为准，不能用改模式来重发。原版接口不提供所需能力时保留原工具，以实际参数声明为准。`accepted` 只表示送达，是否进入本轮用 `remote_task_result` 核对。
+
+目标 Host 需支持原生插话。若请求被拒绝，不会自动改排队或重发。会话正在中止时，原生驱动会将新消息顺延至下一轮；空闲唤醒时若仍有积压，可能与队首共用一轮。切换插件后若其他执行策略仍缓存旧工具，请重新加载后检查 `mode` 是否可用。
 
 ## 配置
 
