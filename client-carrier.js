@@ -1,4 +1,4 @@
-import { SessionStreams, waitForSignal } from './client-streams.js';
+import { SessionStreams, waitForSignal, carrierError } from './client-streams.js';
 
 // Only in-flight reads are shared. The last cancelled waiter removes the
 // entry synchronously, before a new generation can join a dying request.
@@ -120,16 +120,86 @@ export async function installSessionCarrier(ctx, { fetch: send = globalThis.fetc
   const makeStreams = () => typeof connection.openWebSocket === 'function' ? new SessionStreams(path => connection.openWebSocket(path), viewId) : undefined;
   streams = makeStreams();
   const expired = result => !result?.ok && (result?.error?.code === 'session-hosts/view-expired' || result?.error?.message === 'VIEW_UNAVAILABLE');
+  const rejected = error => Object.assign(new Error(error.message), error, { isDSHRemoteError: true });
+  // createWebConnectionRpc reports non-2xx ping/attach as a plain Error.
+  const statusOf = error => error?.status ?? error?.response?.status ??
+    Number(/^transport failure for \/dsh-session-hosts\/(?:ping|attach): HTTP (\d{3})$/.exec(error?.message)?.[1]);
+  const temporary = error => !error?.isDSHRemoteError && (
+    error?.dshRemoteStreamFailure?.kind === 'carrier' || error?.code === 'gateway/carrier-lost' ||
+    [408, 502, 503, 504].includes(statusOf(error)) || ['ECONNRESET','ECONNREFUSED','ETIMEDOUT'].includes(error?.code) ||
+    (error instanceof TypeError && error.message === 'Failed to fetch'));
+  // A native RemoteSnapshotStream is single-use. After its consumer exits,
+  // reconnecting the socket alone cannot subscribe the replacement view.
+  // Observe actual opens, not saved rows (the model retains stale folders).
+  const nativeFollows = new Set();
+  let repair, timer, blockedView, failures = 0, renewed = false;
+  let workspaceView = new AbortController();
+  const cancelRepair = () => {
+    clearTimeout(timer); timer = undefined;
+    repair?.abort(); repair = undefined;
+  };
+  active.addEventListener('abort', cancelRepair, { once: true });
+  function ensureWorkspace() {
+    if (active.aborted || blockedView === viewId || nativeFollows.size || repair || timer !== undefined) return;
+    const model = ctx.workspaces?.list;
+    if (typeof model?.replaceBaseline !== 'function' || !registry.get('workspace/follow')?.result?.create) return;
+    // Let the normal consumer win startup, transport migration and retries.
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (active.aborted || blockedView === viewId || nativeFollows.size || repair) return;
+      const snapshot = model.getSnapshot();
+      // A terminal error from before this adapter cannot be treated as a
+      // network loss. Only a newly authenticated view can supersede it.
+      if (!renewed && snapshot?.state === 'error' && !temporary(snapshot.error)
+        && !(snapshot.error?.code === 'gateway/internal' && temporary(snapshot.error.cause))) return;
+      const stop = repair = new AbortController();
+      void recoverWorkspace(model, stop);
+    }, Math.min(10000, 500 * 2 ** Math.min(failures, 5)));
+  }
+  async function recoverWorkspace(model, stop) {
+    try {
+      const codec = registry.get('workspace/follow').result.create();
+      let opening = true;
+      // The federated Host always folds workspace deltas into full replacements.
+      // Stay on the same authenticated carrier and use the installed wire codec
+      // and native model. Never populate ungrouped sessions from a raw catalog.
+      for await (const raw of wrappedOpen('/api', 'workspace/follow', { args: {} }, stop.signal, undefined, stop)) {
+        if (stop.signal.aborted || repair !== stop) return;
+        const frame = codec.parse(raw);
+        if (frame.type !== (opening ? 'baseline' : 'replace')) throw new Error('Invalid workspace generation');
+        model.replaceBaseline(frame.value);
+        opening = false; failures = 0;
+      }
+      if (!stop.signal.aborted) throw carrierError('Workspace subscription ended');
+    } catch (error) {
+      if (stop.signal.aborted || active.aborted || repair !== stop) return;
+      if (!temporary(error)) {
+        blockedView = viewId;
+        if (error?.isDSHRemoteError && error.code && error.details) {
+          try { model.handleStreamFailure?.(error); } catch { /* older model expects a branded RemoteError */ }
+        }
+        console.error('[remote-workspaces] Workspace recovery rejected or invalid');
+        return;
+      }
+      failures++;
+    } finally {
+      if (repair === stop) { repair = undefined; ensureWorkspace(); }
+    }
+  }
   async function renew(previous) {
     active.throwIfAborted();
     if (viewId !== previous) return;
     if (!renewal) {
       renewal = (async () => {
         const result = await rpc('attach', { baseHost }, active);
-        if (!result.ok) throw Object.assign(new Error(result.error.message), result.error);
-        if (result.value.baseHost !== baseHost) throw new Error('Session ownership changed during reconnect');
+        if (!result.ok) throw rejected(result.error);
+        if (result.value.baseHost !== baseHost) throw rejected({ message: 'Session ownership changed during reconnect', code: 'session-hosts/owner-changed' });
         active.throwIfAborted();
-        const old = streams; viewId = result.value.viewId; streams = makeStreams(); old?.dispose();
+        const old = streams, previousWorkspace = workspaceView;
+        viewId = result.value.viewId; streams = makeStreams();
+        workspaceView = new AbortController(); renewed = true; failures = 0;
+        previousWorkspace.abort(carrierError('Session view replaced')); old?.dispose();
+        cancelRepair(); ensureWorkspace();
         void rpc('close', { viewId: previous }, AbortSignal.timeout(5000)).catch(() => {});
       })().finally(() => { renewal = undefined; });
     }
@@ -154,7 +224,7 @@ export async function installSessionCarrier(ctx, { fetch: send = globalThis.fetc
   function ensureView(requestSignal) {
     return ping(viewId, requestSignal, async signal => {
       const result = await viewCall('ping', {}, signal);
-      if (!result.ok) throw Object.assign(new Error(result.error.message), result.error);
+      if (!result.ok) throw rejected(result.error);
     });
   }
   const identityFields = new Set(['sessionId', 'agentId', 'workspaceId', 'environmentId', 'defaultEnvironmentId', 'workspaceFileScopeId', 'parentSessionId', 'childSessionId', 'parentSession', 'beforeSessionId', 'beforeWorkspaceId', 'sessionIds', 'workspaceIds']);
@@ -205,25 +275,69 @@ export async function installSessionCarrier(ctx, { fetch: send = globalThis.fetc
       return result.ok ? result : { ...result, error: localized(result.error) };
     } catch (error) { throw localized(error); }
   };
-  const wrappedOpen = (channel, endpoint, payload, requestSignal, uplink) => {
+  const wrappedOpen = (channel, endpoint, payload, requestSignal, uplink, recovery) => {
     if (!federated(channel, endpoint, payload)) {
       // undefined preserves the installed Gateway's own native mux fallback.
       return originalOpen?.call(connection.rpc, channel, endpoint, payload, requestSignal, uplink);
     }
     const activeSignal = AbortSignal.any([active, ...requestSignal ? [requestSignal] : []]);
     return { async *[Symbol.asyncIterator]() {
-      // On socket replacement verify that the server still recognizes this
-      // view before opening streams; idle cleanup must never trap reconnect.
+      if (endpoint !== 'workspace/follow' || recovery) {
+        yield* consume(); return;
+      }
+      activeSignal.throwIfAborted();
+      nativeFollows.add(activeSignal); cancelRepair();
       try {
-        if (!streams || streams.socket?.readyState !== 1) await ensureView(activeSignal);
-        yield* (streams ? streams.open(endpoint, payload, activeSignal, registry.get(endpoint)?.uplink ? uplink : undefined) : readStream(endpoint, payload, activeSignal, uplink));
-      } catch (error) {
-        // Unloading this adapter interrupts the carrier, not the native model
-        // that owns the logical subscription. Keep caller cancellation intact.
-        if (active.aborted && !requestSignal?.aborted) throw Object.assign(new Error('Session adapter was replaced', { cause: error }), { dshRemoteStreamFailure: { kind: 'carrier' } });
-        throw localized(error);
+        yield* consume();
+      } finally {
+        nativeFollows.delete(activeSignal);
+        if (!activeSignal.aborted) ensureWorkspace();
       }
     } };
+    async function* consume() {
+      // On socket replacement verify that the server still recognizes this
+      // view before opening streams; idle cleanup must never trap reconnect.
+      let received = false;
+      for (let attempt = 0; ; attempt++) {
+        let sourceView = viewId;
+        try {
+          if (!streams || streams.socket?.readyState !== 1) await ensureView(activeSignal);
+          activeSignal.throwIfAborted();
+          sourceView = viewId;
+          const streamSignal = endpoint === 'workspace/follow' ? AbortSignal.any([activeSignal, workspaceView.signal]) : activeSignal;
+          const source = streams ? streams.open(endpoint, payload, streamSignal, registry.get(endpoint)?.uplink ? uplink : undefined) : readStream(endpoint, payload, streamSignal, uplink);
+          if (endpoint !== 'workspace/follow' && endpoint !== 'session/control') { yield* source; return; }
+          for await (const frame of source) {
+            if (sourceView !== viewId) throw carrierError('Session view replaced');
+            if (endpoint === 'session/control' && !received) ensureWorkspace();
+            received = true;
+            yield frame;
+          }
+          if (endpoint === 'workspace/follow' && !activeSignal.aborted) throw carrierError('Workspace subscription ended');
+          return;
+        } catch (error) {
+          const status = statusOf(error);
+          if (endpoint === 'workspace/follow' && !activeSignal.aborted) {
+            if (sourceView !== viewId) throw carrierError('Session view replaced');
+            if (!temporary(error)) blockedView = sourceView;
+          }
+          if (error?.isDSHRemoteError) throw localized(error);
+          if (status >= 400 && status < 500 && status !== 408) throw rejected({ code: 'session-hosts/http-rejected', message: 'Session stream HTTP ' + status });
+          if (active.aborted && !requestSignal?.aborted) throw carrierError('Session adapter was replaced', error);
+          // The native consumer owns generations and retries once after a drop.
+          // Bridge only transient *opening* failures of this read-only snapshot.
+          // Never send a second baseline in an accepted generation or replay a call.
+          if (activeSignal.aborted || received || endpoint !== 'workspace/follow' || attempt >= 4 || !temporary(error)) throw localized(error);
+          await new Promise(resolve => {
+            const done = () => { clearTimeout(timer); activeSignal.removeEventListener('abort', done); resolve(); };
+            const timer = setTimeout(done, 150 * 2 ** attempt);
+            activeSignal.addEventListener('abort', done, { once: true });
+          });
+          if (active.aborted && !requestSignal?.aborted) throw carrierError('Session adapter was replaced');
+          activeSignal.throwIfAborted();
+        }
+      }
+    }
   };
   function readStream(endpoint, payload, requestSignal, uplink) {
     return { async *[Symbol.asyncIterator]() {
@@ -235,7 +349,13 @@ export async function installSessionCarrier(ctx, { fetch: send = globalThis.fetc
       try {
         const response = await send('dsh-session-hosts/stream', { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin', signal: streamSignal,
           body: JSON.stringify({ type: 'client-request', rpcId: crypto.randomUUID(), method: 'stream', payload: { viewId, endpoint, payload } }) });
-        if (!response.ok || !response.body) throw new Error('Session stream HTTP ' + response.status);
+        if (!response.ok || !response.body) {
+          const error = new Error('Session stream HTTP ' + response.status);
+          if (response.status >= 400 && response.status < 500 && response.status !== 408) {
+            throw Object.assign(error, { code: 'session-hosts/http-rejected', isDSHRemoteError: true, details: { status: response.status } });
+          }
+          throw error;
+        }
         reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = '';
         for (;;) {
           const next = await reader.read(); buffer += decoder.decode(next.value, { stream: !next.done });
@@ -251,8 +371,8 @@ export async function installSessionCarrier(ctx, { fetch: send = globalThis.fetc
           if (next.done) { if (!streamSignal.aborted) throw new Error('SESSION_STREAM_ENDED'); return; }
         }
       } catch (error) {
-        if (error?.isDSHRemoteError) throw error;
-        throw Object.assign(error instanceof Error ? error : new Error(String(error)), { dshRemoteStreamFailure: { kind: 'carrier' } });
+        if (error?.isDSHRemoteError || requestSignal.aborted || error instanceof SyntaxError || error?.message === 'INVALID_STREAM_FRAME') throw error;
+        throw carrierError(error?.message ?? String(error), error);
       } finally { stop.abort(); await reader?.cancel().catch(() => {}); }
     } };
   }
@@ -296,7 +416,12 @@ export async function installSessionCarrier(ctx, { fetch: send = globalThis.fetc
     async *status(signal) {
       const statusSignal = AbortSignal.any([active, ...signal ? [signal] : []]);
       while (!statusSignal.aborted) {
-        try { yield* wrappedOpen('/api', '$hostStatus', { args: {} }, statusSignal); }
+        try {
+          for await (const status of wrappedOpen('/api', '$hostStatus', { args: {} }, statusSignal)) {
+            if (status.online && status.hostId !== 'local') ensureWorkspace();
+            yield status;
+          }
+        }
         catch (error) { if (statusSignal.aborted) return; if (error?.isDSHRemoteError) throw error; }
         if (!statusSignal.aborted) await new Promise(resolve => {
           const done = () => { clearTimeout(timer); statusSignal.removeEventListener('abort', done); resolve(); };

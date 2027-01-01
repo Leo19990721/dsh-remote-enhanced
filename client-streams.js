@@ -90,7 +90,11 @@ class StreamInbox {
   constructor() { this.items = []; this.waiter = undefined; this.done = false; }
   push(value) { if (this.done) return; this.items.push(value); this.wake(); }
   end() { this.done = true; this.wake(); }
-  fail(error) { this.error = error; this.end(); }
+  fail(error) {
+    // A queued Host rejection must survive a following socket close or unload.
+    if (this.done) return;
+    this.error = error; this.end();
+  }
   wake() { this.waiter?.(); this.waiter = undefined; }
   async next() {
     while (!this.items.length && !this.done) await new Promise(resolve => { this.waiter = resolve; });
@@ -99,7 +103,13 @@ class StreamInbox {
     return { done: true };
   }
 }
-function carrierError(message) { return Object.assign(new Error(message), { dshRemoteStreamFailure: { kind: 'carrier' } }); }
+// Gateway consumers use the local carrier-loss code; earlier consumers read
+// the structured marker. A RemoteError from the Host must never be retagged.
+export function carrierError(message, cause) {
+  return Object.assign(new Error(message, { cause }), {
+    code: 'gateway/carrier-lost', dshRemoteStreamFailure: { kind: 'carrier' },
+  });
+}
 export async function waitForSignal(promise, signal) {
   if (!signal) return promise;
   signal.throwIfAborted(); let abort;

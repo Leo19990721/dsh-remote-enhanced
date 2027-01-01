@@ -85,7 +85,7 @@ test('extension lifetime cancellation stays a retryable carrier loss for survivi
   const carrier = await installSessionCarrier(ctx, { signal: lifetime.signal });
   const iterator = ctx.connection.rpc.open('/api', 'session/follow', { args: {} }, consumer.signal)[Symbol.asyncIterator]();
   const pending = iterator.next(); await started.promise; lifetime.abort();
-  try { await assert.rejects(pending, error => error.dshRemoteStreamFailure?.kind === 'carrier'); }
+  try { await assert.rejects(pending, error => error.code === 'gateway/carrier-lost' && error.dshRemoteStreamFailure?.kind === 'carrier'); }
   finally { consumer.abort(); await iterator.return(); await carrier.dispose(); }
 });
 

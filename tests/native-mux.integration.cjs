@@ -17,7 +17,9 @@ const { once } = require('node:events');
   const connection = await load('@deepseek-ai/dsh-client-connection/client');
   const api = await load('@deepseek-ai/dsh-api-gateway/client');
   const { TypertRegistry } = await load('@deepseek-ai/dsh-typert-registry');
-  const { registerFederatedRoute } = await import('../federated-route.js');
+  const candidate = process.env.DSH_CANDIDATE_DIR || path.join(__dirname, '..');
+  const { registerFederatedRoute } = await import(pathToFileURL(path.join(candidate, 'federated-route.js')).href);
+  const localBase = process.argv.includes('--local-sidebar');
   const { installSessionCarrier } = await import('../client-carrier.js');
   const { installSessionModels } = await import('../client-models.js');
   const remotes = [];
@@ -109,7 +111,7 @@ const { once } = require('node:events');
   host.connection = { admit: () => ({ peer: owner }) };
   host.webServer = { register(route) { routes.set(route.path, route); return () => routes.delete(route.path); }, registerUpgrade(route) { upgrades.set(route.path, route); return () => upgrades.delete(route.path); } };
   let inspectViews;
-  const hostFiber = host.plugin({ apply(ctx) { inspectViews = registerFederatedRoute(ctx, { WebSocketServer, baseHost: () => 'remote', local: () => raw('local'), hosts: async () => [{ hostId: 'remote', name: 'Remote-PC', online: remoteOnline }], channels: { async retain(hostId) {
+  const hostFiber = host.plugin({ apply(ctx) { inspectViews = registerFederatedRoute(ctx, { WebSocketServer, baseHost: () => localBase ? 'local' : 'remote', local: () => raw('local'), hosts: async () => [{ hostId: 'remote', name: 'Remote-PC', online: remoteOnline }], channels: { async retain(hostId) {
     assert.equal(hostId, 'remote');
     return { ...raw('remote'), query: (run, signal) => run({ client: { rpc: quotaRpc } }, signal), release: async () => {} };
   } }, descriptor: endpoint => descriptors.get(endpoint) }); } });
@@ -176,7 +178,21 @@ const { once } = require('node:events');
     const apiFiber = ctx.plugin(api); fibers.push(apiFiber); await apiFiber.inertia;
     for (const remote of remotes) await ctx.get('remote').$mount(remote);
     const sessionFiber = ctx.plugin(browserModule('@deepseek-ai/dsh-api-session-controller', modules)); fibers.push(sessionFiber); await sessionFiber.inertia; assert.equal(sessionFiber.state, 2);
-    const workspaceFiber = ctx.plugin(browserModule('@deepseek-ai/dsh-api-workspace-controller', modules)); fibers.push(workspaceFiber); await workspaceFiber.inertia; assert.equal(workspaceFiber.state, 2);
+    const workspaceModule = browserModule('@deepseek-ai/dsh-api-workspace-controller', modules);
+    // Reproduce an existing native model whose one-shot consumer already ended.
+    // Do not start a workspace subscription on its behalf in this fixture.
+    const missingFollow = localBase || process.argv.includes('--missing-follow');
+    const workspaceFiber = ctx.plugin(missingFollow ? { inject: workspaceModule.inject, apply(scope) {
+      const model = new workspaceModule.ClientWorkspaceModel(scope.remote.workspace);
+      new workspaceModule.WorkspaceController(scope, model);
+      if (localBase) {
+        const dates = { createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' };
+        model.replaceBaseline({ items: [{ ...dates, workspaceId: 'old', title: 'Desktop（Remote-PC）', path: 'C:/Desktop', sessionIds: [], defaultEnvironmentId: 'old' }],
+          environments: [{ ...dates, environmentId: 'old', resources: [{ kind: 'dir', path: 'C:/Desktop' }] }], archivedSessionIds: [], pinnedSessionIds: [] });
+        model.handleStreamFailure(new (r('@deepseek-ai/dsh-typert-protocol').RemoteError)('gateway/internal', 'offline', {}, { cause: new api.RemoteStreamCarrierError('lost') }));
+      }
+    } } : workspaceModule);
+    fibers.push(workspaceFiber); await workspaceFiber.inertia; assert.equal(workspaceFiber.state, 2);
     const sessions = ctx.get('sessions'); await sessions.refresh();
     const before = sessions.retain('same', { source: 'mainView' }); await before.ready;
     const binding = before.binding;
@@ -196,9 +212,9 @@ const { once } = require('node:events');
     // listener. Only transport URLs and empty UI slots are synthetic.
     // Keep the first aggregate responses local-only: the initial remote
     // reference must survive until catalog recovery publishes its row.
-    catalogFailures = 2;
+    catalogFailures = localBase ? 0 : 2;
     let factory;
-    vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../native-client.js'), 'utf8'), { window: { __ModuleLoader__: { load(row) { factory = row.factory; } } }, console, queueMicrotask, AbortController, AbortSignal, setTimeout, clearTimeout, Symbol, Promise, crypto: require('node:crypto').webcrypto, fetch: (url, init) => fetch(new URL(url, base), init), TextDecoder, URL, Blob, ReadableStream, JSON, Object, Error });
+    vm.runInNewContext(fs.readFileSync(path.join(candidate, 'native-client.js'), 'utf8'), { window: { __ModuleLoader__: { load(row) { factory = row.factory; } } }, console, queueMicrotask, AbortController, AbortSignal, setTimeout, clearTimeout, Symbol, Promise, crypto: require('node:crypto').webcrypto, fetch: (url, init) => fetch(new URL(url, base), init), TextDecoder, URL, Blob, ReadableStream, JSON, Object, Error });
     const quotaServices = []; let quotaNotices = 0, quotaDisposals = 0, detachedNotices = 0;
     const quotaConsumer = ctx.plugin({ apply(scope) {
       scope.inject(['remoteSubscriptionQuota'], injected => {
@@ -215,6 +231,26 @@ const { once } = require('node:events');
     ctx.on('connection/reset', () => { resets++; });
     clientEntry = ctx.plugin(factory(id => modules[id] || (() => { throw new Error('Unexpected client module ' + id); })()));
     phase = 'production client activation'; await bounded(clientEntry.inertia); assert.equal(clientEntry.state, 2);
+    if (localBase) {
+      phase = 'local base with a stale remote folder, missing subscription and retained error';
+      const remoteRow = () => inspectViews().flatMap(view => view.hosts).find(row => row.hostId === 'remote');
+      const model = ctx.get('workspaces').list;
+      await wait(() => remoteRow()?.catalogReady && remoteRow().streams['session/control']?.state === 'ready');
+      assert.equal(remoteRow().workspaceReady, false);
+      assert.equal(model.getSnapshot().items[0].title, 'Desktop（Remote-PC）');
+      assert.equal(model.getSnapshot().items[0].sessionIds.length, 0);
+      const id = 'dsh-peer:["remote","session","same"]';
+      await wait(() => remoteRow()?.workspaceReady && sessions.list.getSnapshot().byId[id]);
+      const recovered = model.getSnapshot();
+      assert.equal(recovered.state, 'idle'); assert.equal(recovered.error, null);
+      assert.deepEqual(Array.from(recovered.items, w => w.title), ['Desktop', 'Desktop（Remote-PC）']);
+      assert.deepEqual(Array.from(recovered.items[1].sessionIds), [id]);
+      assert.equal(sessions.binding('same'), binding);
+      assert.equal(calls.filter(([host, method]) => host === 'remote' && method === 'workspace/follow').length, 1);
+      before.release();
+      console.log('PASS local base: stale empty folder + control only -> correct remote session, one follow, original binding');
+      return;
+    }
     phase = 'optional quota service install and exact remote responses';
     await wait(() => quotaServices.length === 1 && quotaNotices >= 1);
     const quota = ctx.get('remoteSubscriptionQuota');
@@ -238,6 +274,10 @@ const { once } = require('node:events');
     phase = 'native workspace migration';
     await sessions.refresh();
     await wait(() => ctx.get('workspaces').list.getSnapshot().items.length === 2);
+    if (missingFollow) {
+      assert.equal(calls.filter(([id, method]) => id === 'remote' && method === 'workspace/follow').length, 1);
+      console.log('PASS missing native consumer: one recovered workspace subscription on the original model');
+    }
     assert.deepEqual(Array.from(ctx.get('workspaces').list.getSnapshot().items, row => row.title), ['Desktop', 'Desktop（Remote-PC）']);
     const localId = 'dsh-peer:' + JSON.stringify(['local', 'session', 'same']);
     const local = sessions.retain(localId, { source: 'mainView' }); await local.ready;
@@ -334,6 +374,8 @@ const { once } = require('node:events');
     await wait(() => beforeEviction.session.getSnapshot().openState === 'open');
     assert.equal(sessions.binding('same'), beforeEviction);
     await wait(() => resets > previousResets && routable() && inspectViews().flatMap(view => view.hosts).some(row => row.hostId === 'remote' && row.eventReady && row.catalogReady));
+    await wait(() => inspectViews().flatMap(view => view.hosts).some(row => row.hostId === 'remote' && row.workspaceReady && row.workspaceSessions === 2));
+    await wait(() => sessions.list.getSnapshot().byId.late?.displayTitle === 'Late remote Session');
     assert.equal(resolver.directoryFor('same'), a); assert.equal(resolver.directoryFor(localId), b);
     assert.deepEqual([a, b].map(row => names(row.store.getSnapshot())), ['remote v2', 'local v2']);
     assert.deepEqual((await Promise.all([a.load(), b.load()])).map(names), ['remote v2', 'local v2']);
